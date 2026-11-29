@@ -1,0 +1,12 @@
+{
+  "target": "http://127.0.0.1:5000",
+  "note": "健壮性演示：需要登录的输入点 + 各类 XSS 上下文 + 不稳定端点",
+  "points": [
+    { "path": "secure/report", "method": "GET", "parameters": { "id": "laptop" }, "note": "需登录的字符串型注入点" },
+    { "path": "xss/unquoted", "method": "GET", "parameters": { "q": "hello" }, "note": "无引号属性" },
+    { "path": "xss/inline_script", "method": "GET", "parameters": { "q": "hello" }, "note": "script 块内" },
+    { "path": "xss/comment", "method": "GET", "parameters": { "q": "hello" }, "note": "HTML 注释内" },
+    { "path": "xss/href", "method": "GET", "parameters": { "q": "/home" }, "note": "href 伪协议" },
+    { "path": "sqli/numeric", "method": "GET", "parameters": { "id": "1" }, "note": "数字型布尔" }
+  ]
+}

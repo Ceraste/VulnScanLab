@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Data
+*.db
+*.sqlite3
+scanner.db
+storage/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+
+# Local artifacts
+reports-out/
+*.log
+.DS_Store
+Thumbs.db
+
+# 具体授权目标的输入点清单（只保留通用示例）
+scripts/specs/*.local.json

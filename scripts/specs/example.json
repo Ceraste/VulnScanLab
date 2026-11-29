@@ -1,0 +1,8 @@
+{
+  "target": "http://127.0.0.1:5000",
+  "note": "示例：固定输入点清单（不推荐，默认由爬虫自动发现）。把 path 换成目标里的真实接口。",
+  "points": [
+    { "path": "search", "method": "GET", "parameters": { "q": "laptop" }, "note": "搜索接口" },
+    { "path": "item", "method": "GET", "parameters": { "id": "1" }, "note": "详情接口（数字型）" }
+  ]
+}

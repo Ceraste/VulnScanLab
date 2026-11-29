@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>漏洞扫描报告 — {{ task.id }}</title>
+<style>
+  :root { --bg:#f7f8fa; --fg:#1f2328; --muted:#59636e; --line:#d8dee4; --accent:#0969da;
+          --high:#b42318; --med:#b54708; --low:#3f6212; --code:#f6f8fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:32px; background:var(--bg); color:var(--fg);
+         font:14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:17px; margin:32px 0 12px; padding-bottom:6px; border-bottom:1px solid var(--line); }
+  h3 { font-size:15px; margin:20px 0 8px; }
+  .meta { color:var(--muted); font-size:12.5px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin:16px 0; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  .card .k { color:var(--muted); font-size:12px; }
+  .card .v { font-size:20px; font-weight:600; }
+  table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line);
+          border-radius:8px; overflow:hidden; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { background:#eef1f4; font-weight:600; }
+  tr:last-child td { border-bottom:none; }
+  code, pre { font-family: ui-monospace, Consolas, monospace; font-size:12.5px; }
+  pre { background:var(--code); border:1px solid var(--line); border-radius:6px;
+        padding:10px; overflow-x:auto; white-space:pre-wrap; word-break:break-word; max-height:340px; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11.5px;
+           border:1px solid var(--line); background:#fff; }
+  .sev-high { color:var(--high); border-color:var(--high); }
+  .sev-medium { color:var(--med); border-color:var(--med); }
+  .sev-low, .sev-info { color:var(--low); border-color:var(--low); }
+  .status-confirmed { color:var(--high); font-weight:600; }
+  .status-lead { color:var(--med); font-weight:600; }
+  .note { background:#fff8e6; border:1px solid #f0d9a0; border-radius:6px; padding:10px 12px;
+          color:#6b5200; font-size:12.5px; }
+  .finding { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px 18px;
+             margin-bottom:16px; }
+  .finding .head { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:6px; }
+  .finding .title { font-size:15px; font-weight:600; }
+  dl { margin:8px 0; display:grid; grid-template-columns:120px 1fr; gap:4px 12px; font-size:13px; }
+  dt { color:var(--muted); }
+  dd { margin:0; word-break:break-word; }
+  footer { margin-top:40px; color:var(--muted); font-size:12px; border-top:1px solid var(--line); padding-top:12px; }
+</style>
+</head>
+<body>
+
+<h1>Web 漏洞扫描报告</h1>
+<div class="meta">
+  任务 {{ task.id }} · 目标 {{ target.name if target else '-' }} · 生成于 {{ generated_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC
+</div>
+
+<div class="grid">
+  <div class="card"><div class="k">任务状态</div><div class="v">{{ task.status }}</div></div>
+  <div class="card"><div class="k">已确认发现</div><div class="v">{{ confirmed|length }}</div></div>
+  <div class="card"><div class="k">疑似线索</div><div class="v">{{ leads|length }}</div></div>
+  <div class="card"><div class="k">请求数量</div><div class="v">{{ task.request_count }}</div></div>
+  <div class="card"><div class="k">输入点进度</div><div class="v">{{ task.input_point_done }}/{{ task.input_point_total }}</div></div>
+</div>
+
+<h2>扫描范围与前提</h2>
+<dl>
+  <dt>目标地址</dt><dd><code>{{ target.base_url if target else '-' }}</code></dd>
+  <dt>允许主机</dt><dd>{{ target.allowed_hosts if target else '-' }}</dd>
+  <dt>允许路径前缀</dt><dd>{{ target.allowed_path_prefixes if target else '-' }}</dd>
+  <dt>启用模块</dt><dd>{{ task.modules|join(', ') }}</dd>
+  <dt>限制配置</dt><dd><code>{{ limits_display }}</code></dd>
+  <dt>认证方式</dt>
+  <dd>
+    {% if task.auth_status == 'ok' %}自动登录成功（已完成会话建立）
+    {% elif task.auth_status == 'failed' %}自动登录失败：{{ task.auth_detail }}
+    {% elif task.auth_status == 'expired' %}扫描中途会话失效（已记录）：{{ task.auth_detail }}
+    {% else %}使用配置的会话头（报告中已隐藏 Cookie / Authorization 值）
+    {% endif %}
+  </dd>
+  {% if task.retry_count or task.throttled_count or task.session_refreshes %}
+  <dt>运行稳定性</dt>
+  <dd>重试 {{ task.retry_count }} 次 · 限流退避 {{ task.throttled_count }} 次 · 会话刷新 {{ task.session_refreshes }} 次</dd>
+  {% endif %}
+</dl>
+
+{% if task.error %}
+<div class="note">执行异常记录：{{ task.error }}</div>
+{% endif %}
+
+{% if task.notes %}
+<div class="note">覆盖范围说明：{{ task.notes }}</div>
+{% endif %}
+
+<h2>模块执行情况</h2>
+<table>
+  <thead><tr>
+    <th>模块</th><th>状态</th><th>输入点</th><th>完成</th><th>不支持</th><th>请求</th><th>发现</th><th>说明</th>
+  </tr></thead>
+  <tbody>
+  {% for run in module_runs %}
+    <tr>
+      <td>{{ run.module }}</td>
+      <td>{{ run.status }}</td>
+      <td>{{ run.points_total }}</td>
+      <td>{{ run.points_done }}</td>
+      <td>{{ run.points_unsupported }}</td>
+      <td>{{ run.requests_made }}</td>
+      <td>{{ run.findings_count }}</td>
+      <td>{{ run.unsupported_reason or run.error or '-' }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="8">无模块执行记录</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+{% if not findings %}
+<div class="note">本次扫描未产生发现。注意：无发现不等于无漏洞，请结合“模块执行情况”中的未支持/失败/预算耗尽记录理解结果。</div>
+{% endif %}
+
+<h2>发现清单</h2>
+{% for f in findings %}
+<div class="finding">
+  <div class="head">
+    <span class="title">{{ f.title }}</span>
+    <span class="badge sev-{{ f.severity }}">风险 {{ f.severity }}</span>
+    <span class="badge">置信度 {{ f.confidence }}</span>
+    <span class="badge">复核 {{ f.review_status }}</span>
+    <span class="status-{{ f.status }}">{{ f.status }}</span>
+  </div>
+  <dl>
+    <dt>规则 ID</dt><dd><code>{{ f.rule_id }}</code></dd>
+    <dt>接口</dt><dd><code>{{ f.method }} {{ f.url }}</code></dd>
+    <dt>参数位置</dt><dd>{{ f.parameter_location }} → <code>{{ f.parameter_name }}</code></dd>
+    <dt>复扫标识</dt><dd><code>{{ f.fingerprint }}</code></dd>
+    {% if f.detail.get('context') %}<dt>上下文</dt><dd><code>{{ f.detail.get('context') }}</code></dd>{% endif %}
+    {% if f.detail.get('csp') %}<dt>CSP</dt><dd><code>{{ f.detail.get('csp') }}</code></dd>{% endif %}
+    {% if f.detail.get('unsupported_reason') %}<dt>未确认原因</dt><dd>{{ f.detail.get('unsupported_reason') }}</dd>{% endif %}
+  </dl>
+
+  {% if f.detail.get('pairs') %}
+  <h3>布尔差异对照</h3>
+  <table>
+    <thead><tr><th>组</th><th>真条件</th><th>假条件</th><th>相似度(base,true)</th><th>相似度(base,false)</th><th>相似度(true,false)</th><th>结论</th></tr></thead>
+    <tbody>
+      {% for p in f.detail.get('pairs') %}
+      <tr>
+        <td>{{ p.get('pair') }}</td>
+        <td><code>{{ p.get('payload_true', '-') }}</code></td>
+        <td><code>{{ p.get('payload_false', '-') }}</code></td>
+        <td>{{ p.get('sim_base_true', '-') }}</td>
+        <td>{{ p.get('sim_base_false', '-') }}</td>
+        <td>{{ p.get('sim_true_false', '-') }}</td>
+        <td>{{ p.get('result') }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if f.detail.get('executions') %}
+  <h3>浏览器验证</h3>
+  <table>
+    <thead><tr><th>payload</th><th>执行</th><th>页面</th><th>耗时(ms)</th><th>原因</th></tr></thead>
+    <tbody>
+      {% for e in f.detail.get('executions') %}
+      <tr>
+        <td><code>{{ e.get('payload') }}</code></td>
+        <td>{{ '是' if e.get('result', {}).get('executed') else '否' }}</td>
+        <td><code>{{ e.get('result', {}).get('page_url', '') }}</code></td>
+        <td>{{ e.get('result', {}).get('duration_ms', '') }}</td>
+        <td>{{ e.get('result', {}).get('blocked_reason') or e.get('result', {}).get('error') or '-' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if f.detail.get('error_leads') %}
+  <h3>错误线索</h3>
+  <table>
+    <thead><tr><th>引擎</th><th>payload</th><th>特征</th></tr></thead>
+    <tbody>
+      {% for e in f.detail.get('error_leads') %}
+      <tr><td>{{ e.get('engine') }}</td><td><code>{{ e.get('payload') }}</code></td><td><code>{{ e.get('signature') }}</code></td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h3>证据（{{ f.evidence_ids|length }} 条）</h3>
+  {% for eid in f.evidence_ids %}
+    {% set ev = evidence_by_id.get(eid) %}
+    {% if ev %}
+    <div>
+      <div class="meta">证据 {{ ev.probe_id }} · {{ ev.kind }} · {{ ev.label }}</div>
+      <dl>
+        <dt>请求摘要</dt><dd><code>{{ ev.request_summary }}</code></dd>
+        {% if ev.diff_summary %}<dt>差异摘要</dt><dd><code>{{ ev.diff_summary }}</code></dd>{% endif %}
+        {% if ev.extra %}<dt>附加信息</dt><dd><code>{{ ev.extra }}</code></dd>{% endif %}
+      </dl>
+      <pre>{{ ev.response_snippet }}</pre>
+    </div>
+    {% endif %}
+  {% endfor %}
+
+  <h3>修复建议</h3>
+  <p>{{ f.remediation }}</p>
+</div>
+{% endfor %}
+
+<footer>
+  风险等级描述可能影响；置信度描述证据充分程度，两者分别保存。疑似线索不计入“已确认漏洞”统计。
+  报告中所有目标返回内容均以转义文本展示，不会在报告页面执行。
+</footer>
+
+</body>
+</html>
