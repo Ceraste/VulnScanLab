@@ -33,6 +33,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:8000", "http://127.0.0.1:8000",
+                   "http://localhost:8010", "http://127.0.0.1:8010",
                    "http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
@@ -89,13 +90,10 @@ def root() -> PlainTextResponse:
 app.mount("/reports", StaticFiles(directory=str(REPORT_DIR), check_dir=False), name="reports")
 
 # 前端构建产物：SPA 需要路由回退（/app/targets 这类子路由要回 index.html）
-_FRONTEND_ROOT = FRONTEND_DIST if FRONTEND_DIST.exists() else STATIC_DIR
-
-
 @app.get("/app", include_in_schema=False)
 @app.get("/app/{full_path:path}", include_in_schema=False)
 def _serve_frontend(full_path: str = ""):
-    root = _FRONTEND_ROOT.resolve()
+    root = (FRONTEND_DIST if FRONTEND_DIST.exists() else STATIC_DIR).resolve()
     if not root.exists():
         return PlainTextResponse("frontend not built", status_code=404)
     if full_path:

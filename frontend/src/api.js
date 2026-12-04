@@ -26,6 +26,7 @@ export function getApiToken() {
 export default {
   // targets
   listTargets: () => api.get('/targets').then((r) => r.data),
+  getTarget: (id) => api.get(`/targets/${id}`).then((r) => r.data),
   createTarget: (payload) => api.post('/targets', payload).then((r) => r.data),
   deleteTarget: (id) => api.delete(`/targets/${id}`),
   authTest: (targetId, payload) =>
@@ -55,6 +56,12 @@ export default {
       review_status: reviewStatus,
       ...(reviewNote === undefined ? {} : { review_note: reviewNote }),
     }).then((r) => r.data),
+
+  // importers：OpenAPI / HAR → 请求模板
+  importOpenapi: (doc, baseUrl = '') =>
+    api.post('/import/openapi', doc, { params: { base_url: baseUrl } }).then((r) => r.data),
+  importHar: (har, baseUrl = '') =>
+    api.post('/import/har', har, { params: { base_url: baseUrl } }).then((r) => r.data),
 
   // misc
   listPlugins: () => api.get('/plugins').then((r) => r.data),

@@ -11,6 +11,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes('node_modules/@element-plus/icons-vue')) return 'ep-icons'
           if (id.includes('node_modules/element-plus')) return 'element-plus'
           if (id.includes('node_modules/@element-plus')) return 'element-plus'
           if (id.includes('node_modules/vue') || id.includes('node_modules/@vue')) return 'vue'
@@ -19,7 +20,7 @@ export default defineConfig({
         },
       },
     },
-    chunkSizeWarningLimit: 900,
+    chunkSizeWarningLimit: 1000,
   },
   server: {
     port: 5173,
