@@ -99,6 +99,20 @@ def test_crawl_allowlist_enables_post_search(lab_server):
                for t in result.templates), [t.url for t in result.templates]
 
 
+def test_crawl_allow_stateful_still_skips_credential_endpoints(lab_server):
+    """勾选“允许写操作”也不能自动探测改角色/改密码类端点。"""
+    from app.scanner.crawler import crawl
+
+    client = _client(lab_server)
+    result = crawl(client, [f"{lab_server}/safety/demo"], client.scope,
+                   depth=0, max_pages=1, allow_stateful=True)
+    client.close()
+
+    urls = {t.url for t in result.templates}
+    assert not any(u.endswith("/write/role") for u in urls), urls
+    assert any("hard-denied" in s for s in result.skipped_stateful), result.skipped_stateful
+
+
 # ---------------------------------------------------------------- 客户端防线
 def test_http_client_blocks_write_endpoints(lab_server):
     _reset_writes(lab_server)
@@ -111,6 +125,34 @@ def test_http_client_blocks_write_endpoints(lab_server):
     client.close()
     # 计数器必须仍是 0：请求根本没发出去
     assert not _write_counters(lab_server)
+
+
+def test_http_client_blocks_credential_endpoint_even_when_stateful_allowed(lab_server):
+    """block_stateful=False（允许写操作）时，凭据/权限端点仍被拦截。"""
+    from urllib.parse import urlsplit
+    parsed = urlsplit(lab_server)
+    scope = ScopeLimits(hosts=[(parsed.hostname, parsed.port)], path_prefixes=["/"])
+    client = HttpClient(scope, rate_per_second=100, request_budget=20,
+                        block_stateful=False)
+    with pytest.raises(StateChangingBlocked):
+        client.request("POST", f"{lab_server}/write/role", data={"role": "admin"})
+    assert any("hard-denied" in s for s in client.blocked_stateful)
+    client.close()
+
+
+def test_http_client_credential_endpoint_can_be_explicitly_allowlisted(lab_server):
+    """确需测试时，必须逐条路径显式放行，而不是整站放开。"""
+    from urllib.parse import urlsplit
+    parsed = urlsplit(lab_server)
+    scope = ScopeLimits(hosts=[(parsed.hostname, parsed.port)], path_prefixes=["/"])
+    client = HttpClient(scope, rate_per_second=100, request_budget=20,
+                        block_stateful=False,
+                        allowed_stateful_prefixes=["/profile/password"])
+    # 靶场没有该路由，返回 404 即可；关键是没有抛 StateChangingBlocked
+    resp = client.request("POST", f"{lab_server}/profile/password",
+                          data={"old_password": "a", "new_password": "b"})
+    assert resp.status_code == 404
+    client.close()
 
 
 def test_http_client_allows_allowlisted_post(lab_server):

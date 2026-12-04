@@ -43,10 +43,16 @@ def parse_args() -> argparse.Namespace:
                    help="额外登录字段 key=value，如 invite_code=XXXX（可多次）")
     p.add_argument("--login-paths", default="",
                    help="覆盖默认登录路径特征，逗号分隔（一般不需要）")
+    p.add_argument("--account", action="append", default=[],
+                   help="附加测试账号，格式 名称:用户名:密码[:high|medium|low]，可多次指定")
+    p.add_argument("--account-anon", action="append", default=[],
+                   help="附加匿名身份名称，可多次指定（用于未授权访问检测）")
     p.add_argument("--no-auto-login", action="store_true")
 
     # 采集
     p.add_argument("--spec", default="", help="固定输入点清单（可选，不推荐）")
+    p.add_argument("--entry-url", action="append", default=[],
+                   help="显式入口 URL，可多次指定（默认只用基础 URL）")
     p.add_argument("--depth", type=int, default=2)
     p.add_argument("--max-pages", type=int, default=30)
     p.add_argument("--render-js", action="store_true", help="用浏览器渲染后采集（SPA）")
@@ -57,6 +63,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--budget", type=int, default=800)
     p.add_argument("--proxy", default="", help="显式代理，如 http://127.0.0.1:8080")
     p.add_argument("--timeout", type=int, default=1800)
+    p.add_argument("--limits-json", default="",
+                   help="追加 limits 配置的 JSON 文件（upload / csrf / ssrf_wait_seconds 等）")
 
     # 副作用控制（默认安全：只测无副作用的请求）
     p.add_argument("--allow-path", action="append", default=[],
@@ -171,6 +179,31 @@ def main() -> int:
         print(f"[auth] 自动登录：用户名={login_config['username']}，"
               f"额外字段={list(login_config['extra_fields'].keys()) or '无'}")
 
+    extra_accounts = []
+    for spec in args.account:
+        parts = spec.split(":", 3)
+        if len(parts) < 3:
+            raise SystemExit("--account 格式应为 名称:用户名:密码[:权限]")
+        name, username, password = parts[0], parts[1], parts[2]
+        level = parts[3] if len(parts) > 3 else "low"
+        if level not in ("high", "medium", "low"):
+            raise SystemExit("--account 权限只能是 high / medium / low")
+        extra_accounts.append({"name": name, "username": username,
+                               "password": password, "level": level})
+    for name in args.account_anon:
+        extra_accounts.append({"name": name, "anonymous": True})
+    if extra_accounts:
+        merged = list(limits.get("accounts") or []) + extra_accounts
+        limits["accounts"] = merged
+        print(f"[authz] 附加账号：{[a['name'] for a in extra_accounts]}")
+
+    if args.limits_json:
+        extra = json.loads(Path(args.limits_json).read_text(encoding="utf-8"))
+        if not isinstance(extra, dict):
+            raise SystemExit("--limits-json 必须是一个 JSON 对象")
+        limits.update(extra)
+        print(f"[limits] 已合并 {args.limits_json}：{sorted(extra.keys())}")
+
     payload: Dict = {
         "target_id": target_id,
         "modules": [m.strip() for m in args.module.split(",") if m.strip()],
@@ -182,8 +215,9 @@ def main() -> int:
         payload["request_templates"] = build_templates(base, points)
         print(f"[spec] 固定 {len(points)} 个输入点")
     else:
-        payload["entry_urls"] = [base + "/"]
-        print(f"[crawl] 从 {base}/ 自动发现输入点（depth={args.depth}, max_pages={args.max_pages}）")
+        payload["entry_urls"] = list(args.entry_url) or [base + "/"]
+        print(f"[crawl] 从 {', '.join(payload['entry_urls'])} 自动发现输入点"
+              f"（depth={args.depth}, max_pages={args.max_pages}）")
 
     r = API_CLIENT.post(f"{args.api}/api/tasks", json=payload)
     r.raise_for_status()

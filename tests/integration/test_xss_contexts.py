@@ -144,3 +144,14 @@ def test_csp_helpers():
     encoded = "&lt;script&gt;__vulnscan_report(&quot;t&quot;)&lt;/script&gt;"
     notes = detect_encoding(payload, encoded)
     assert any("html_entity" in n for n in notes), notes
+
+def test_dom_sink_confirmed_with_browser(client, validator, lab_server):
+    """参数经前端脚本流入 innerHTML：应通过 Sink Hook 取得运行时证据。"""
+    res = _scan(client, validator, f"{lab_server}/xss/dom_inner?keyword=hello", "keyword",
+                limits={"browser_timeout_ms": 8000, "xss_dom": True})
+    confirmed = [f for f in res.findings if f.status.value == "confirmed"]
+    assert confirmed, [(f.rule_id, f.status.value, f.detail.get("unsupported_reason"))
+                       for f in res.findings]
+    f = confirmed[0]
+    assert f.rule_id in ("xss.dom_sink", "xss.dom_executed")
+    assert f.detail.get("sinks"), f.detail

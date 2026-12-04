@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .baseline import collect_baseline
 from .browser import BrowserUnavailable, BrowserValidator
 from .auth import AuthConfig, AuthError, AuthSession
+from .callback import CallbackServer, build_oob_provider
 from .crawler import CrawlResult, crawl
 from .http_client import (
     BudgetExhausted,
@@ -25,7 +26,7 @@ from .http_client import (
     SessionExpired,
     TaskCancelled,
 )
-from .safety import StateChangingBlocked, classify, normalize_prefixes
+from .safety import StateChangingBlocked, classify, is_allowlisted, is_hard_denied, normalize_prefixes
 from .models import (
     Confidence,
     EvidenceRecord,
@@ -67,6 +68,57 @@ class EngineOutcome:
     finished_at: Optional[datetime] = None
 
 
+LEVEL_ORDER = {"high": 3, "medium": 2, "low": 1}
+LEVEL_LABEL = {"high": "高", "medium": "中", "low": "低"}
+
+
+def _account_level(item: Dict[str, Any]) -> str:
+    level = str(item.get("level") or "").lower()
+    if level in LEVEL_ORDER:
+        return level
+    if item.get("primary"):      # 兼容旧字段
+        return "high"
+    return "low"
+
+
+def _parse_accounts(limits: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """解析多账号配置；权限由 level（high/medium/low）决定。
+
+    - 权限最高的账号作为主账号（用于采集与常规检测），同级取第一个；
+    - 兼容旧的单账号 limits.login。
+    """
+    raw = limits.get("accounts") or []
+    entries: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        cfg_raw = dict(item)
+        cfg_raw.setdefault("auto_discover", True)
+        entries.append({
+            "name": str(item.get("name") or f"account{idx + 1}"),
+            "anonymous": bool(item.get("anonymous")),
+            "level": _account_level(item),
+            "primary": False,
+            "config": AuthConfig.from_dict(cfg_raw),
+        })
+    if not entries and limits.get("login"):
+        entries.append({
+            "name": "primary", "anonymous": False, "level": "high", "primary": True,
+            "config": AuthConfig.from_dict(limits["login"]),
+        })
+    if entries and not any(e["primary"] for e in entries):
+        candidates = [e for e in entries if not e["anonymous"]]
+        if limits.get("login"):
+            entries.insert(0, {
+                "name": "primary", "anonymous": False, "level": "high", "primary": True,
+                "config": AuthConfig.from_dict(limits["login"]),
+            })
+        elif candidates:
+            top = max(candidates, key=lambda e: LEVEL_ORDER.get(e["level"], 0))
+            top["primary"] = True
+    return entries
+
+
 class ScannerEngine:
     def __init__(
         self,
@@ -96,7 +148,15 @@ class ScannerEngine:
         self.browser_enabled = browser_enabled
         self.on_progress = on_progress
         self.cancel_signal = cancel_signal
-        self.auth_config = AuthConfig.from_dict(limits.get("login") or None)
+        # 多账号：limits.accounts 优先；兼容旧的单账号 limits.login
+        self.accounts = _parse_accounts(limits)
+        primary = next((a for a in self.accounts if a["primary"]), None)
+        self.primary_level = primary["level"] if primary else "high"
+        self.auth_config = (primary["config"] if primary
+                            else AuthConfig.from_dict(limits.get("login") or None))
+        self._secondary_sessions: List[Any] = []
+        self._authz_accounts: List[Dict[str, Any]] = []
+        self._endpoints: List[str] = []
         self.auth = AuthSession(
             self.auth_config,
             base_url,
@@ -118,14 +178,18 @@ class ScannerEngine:
             block_stateful=not bool(limits.get("allow_stateful")),
             allowed_stateful_prefixes=normalize_prefixes(
                 limits.get("allowed_stateful_paths") or ()),
+            # 会话刷新后同步浏览器侧 Cookie，避免后续 Playwright 验证仍带过期会话
+            on_session_refresh=self._sync_browser_session,
         )
         self.browser: Optional[BrowserValidator] = None
+        self.callback: Optional[CallbackServer] = None
         self._browser_available = False
         self._browser_error = ""
         self._seen_findings = set()      # (category|url|method|location|name) 去重
         self._findings: List[FindingRecord] = []
         self._evidence: List[EvidenceRecord] = []
         self._module_results: Dict[str, PluginResult] = {}
+        self._baseline_cache: Dict[str, Any] = {}
         self._skipped_stateful: List[str] = []   # 因副作用被跳过的请求
         self._skipped_locations: set = set()     # 因模块不支持被跳过的参数位置
         self._module_had_failure: set = set()
@@ -135,7 +199,16 @@ class ScannerEngine:
     def close(self) -> None:
         if self.browser is not None:
             self.browser.close()
+        if self.callback is not None:
+            self.callback.stop()
+            self.callback = None
         self.auth.close()
+        for session in self._secondary_sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+        self._secondary_sessions = []
         self.client.close()
 
     def cancelled(self) -> bool:
@@ -154,6 +227,21 @@ class ScannerEngine:
                 pass
 
     # -- 浏览器 ----------------------------------------------------------
+    def _sync_browser_session(self, headers: Dict[str, str]) -> None:
+        if self.browser is not None and headers:
+            self.browser.refresh_session_headers(headers)
+
+    def _ensure_callback(self) -> Optional[CallbackServer]:
+        """SSRF 用的回调服务：整个任务复用一个实例。"""
+        if self.callback is None:
+            try:
+                self.callback = CallbackServer()
+            except Exception as exc:  # noqa: BLE001
+                outcome_notes = f"callback server 启动失败: {exc}"
+                self._skipped_stateful.append(outcome_notes)
+                return None
+        return self.callback
+
     def _ensure_browser(self) -> None:
         if self.browser is not None:
             return
@@ -213,6 +301,9 @@ class ScannerEngine:
             # 1) 采集
             self._progress(phase="crawl", status="running")
             templates = self._collect()
+            self._endpoints = self._collect_endpoints(templates)
+            if "authz" in self.modules:
+                self._prepare_authz_accounts(outcome)
             outcome.crawl = self._crawl_result
             if self.cancelled():
                 return self._finalize(outcome, "cancelled", started)
@@ -231,12 +322,16 @@ class ScannerEngine:
                     if self._crawl_result.failures:
                         reason += f"；示例失败：{self._crawl_result.failures[0][:160]}"
                 for module in self.modules:
+                    module_cls = plugin_class(module)
+                    if module_cls is not None and getattr(module_cls, "task_level", False):
+                        continue  # 任务级模块不依赖输入点，交给 _run_task_level_modules
                     self._module_results[module] = PluginResult(
                         module=module,
                         status=ModuleStatus.UNSUPPORTED,
                         unsupported_reason=reason,
                     )
                 outcome.unsupported.append(reason)
+                self._run_task_level_modules(outcome)
                 return self._finalize(outcome, "completed", started)
 
             self._ensure_browser()
@@ -297,6 +392,8 @@ class ScannerEngine:
                                input_point_total=len(points), input_point_done=idx,
                                request_count=self.client.request_count,
                                finding_count=len(self._findings))
+
+            self._run_task_level_modules(outcome)
 
             status = "completed"
             if any(r.status == ModuleStatus.FAILED for r in self._module_results.values()):
@@ -375,9 +472,15 @@ class ScannerEngine:
             if "json" in content_type.lower():
                 try:
                     data = _json.loads(body)
-                    if isinstance(data, dict):
-                        params = [ParameterRef(name=k, location=ParamLocation.JSON,
-                                               original_value=str(v)) for k, v in data.items()]
+                    # 枚举任意层级的标量路径（如 filter.keyword、items[0].id），
+                    # 避免只变异顶层字段导致数字型/嵌套 JSON 静默失效。
+                    from .mutate import iter_json_scalar_paths
+                    params = [
+                        ParameterRef(name=path, location=ParamLocation.JSON,
+                                     original_value=str(value))
+                        for path, value in iter_json_scalar_paths(data)
+                        if path
+                    ]
                 except ValueError:
                     pass
             else:
@@ -411,6 +514,11 @@ class ScannerEngine:
             if not self.scope.allows(tpl.url):
                 continue
 
+            if is_hard_denied(tpl.url) and not is_allowlisted(tpl.url, allowlist):
+                self._skipped_stateful.append(
+                    f"{tpl.method} {tpl.url}: credential endpoint (hard-denied)")
+                continue
+
             # 第二道防线：即使模板来自内联配置，写操作也默认拒绝
             ok, reason = classify(tpl.method, tpl.url,
                                   [p.name for p in tpl.parameters], allowlist)
@@ -432,16 +540,117 @@ class ScannerEngine:
                 points.append((tpl, p))
         return points
 
+    # -- 任务级能力（多账号越权） -----------------------------------------
+    def _collect_endpoints(self, templates: List[RequestTemplate]) -> List[str]:
+        """收集只读端点：采集到的页面 + GET 模板的完整 URL。"""
+        from urllib.parse import urlencode
+
+        urls: List[str] = []
+        if self._crawl_result is not None:
+            urls.extend(self._crawl_result.pages)
+        for tpl in templates:
+            if tpl.method.upper() != "GET":
+                continue
+            query = {p.name: p.original_value for p in tpl.parameters
+                     if p.location == ParamLocation.QUERY}
+            urls.append(tpl.url + ("?" + urlencode(query) if query else ""))
+        seen = set()
+        out = []
+        for url in urls:
+            if url in seen or not self.scope.allows(url):
+                continue
+            seen.add(url)
+            out.append(url)
+        return out
+
+    def _prepare_authz_accounts(self, outcome: EngineOutcome) -> None:
+        """建立次级账号会话（低权限/匿名），供越权比对使用。"""
+        for acct in self.accounts:
+            if acct["primary"]:
+                continue
+            if acct["anonymous"]:
+                self._authz_accounts.append(
+                    {"name": acct["name"], "anonymous": True, "headers": {},
+                     "level": "anonymous"})
+                continue
+            if LEVEL_ORDER.get(acct["level"], 0) >= LEVEL_ORDER.get(self.primary_level, 0):
+                # 同级或更高权限的账号无法证明越权，跳过
+                continue
+            if not acct["config"].enabled:
+                continue
+            session = AuthSession(acct["config"], self.base_url,
+                                  verify_tls=self.scope.verify_tls,
+                                  proxy=self.limits.get("proxy", ""))
+            try:
+                session.establish()
+            except Exception as exc:  # noqa: BLE001
+                outcome.unsupported.append(
+                    f"测试账号 {acct['name']} 登录失败：{type(exc).__name__}: {exc}"[:300])
+                session.close()
+                continue
+            self._secondary_sessions.append(session)
+            self._authz_accounts.append(
+                {"name": acct["name"], "anonymous": False,
+                 "headers": session.headers(), "level": acct["level"]})
+
+    def _run_task_level_modules(self, outcome: EngineOutcome) -> None:
+        for module in self.modules:
+            cls = plugin_class(module)
+            if cls is None or not getattr(cls, "task_level", False):
+                continue
+            if self.cancelled():
+                return
+            if self.client.remaining_budget() <= 2:
+                outcome.errors.append("request budget exhausted; task-level modules not executed")
+                return
+            plugin = get_plugin(module)
+            ctx = ScanContext(
+                task_id=self.task_id,
+                target_scope=self.scope,
+                request_template=RequestTemplate(
+                    method="GET",
+                    url=self.entry_urls[0] if self.entry_urls else self.base_url),
+                parameter=ParameterRef(name="", location=ParamLocation.QUERY),
+                baseline=None,
+                session=self.client,
+                limits=self.limits,
+                cancel_signal=self.cancel_signal,
+                probe_prefix=module,
+                endpoints=self._endpoints,
+                accounts=self._authz_accounts,
+            )
+            try:
+                res = plugin.run(ctx)
+            except (TaskCancelled, BudgetExhausted):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                res = PluginResult(module=module, status=ModuleStatus.FAILED,
+                                   points_total=1, points_done=0,
+                                   error=f"{type(exc).__name__}: {exc}")
+            self._merge_module_result(module, res)
+            outcome.evidence.extend(ctx.evidence_store)
+            self._evidence.extend(ctx.evidence_store)
+            for finding in res.findings:
+                self._add_finding(finding)
+
     # -- 单点扫描 --------------------------------------------------------
     def _scan_point(self, template: RequestTemplate, param: ParameterRef,
                     outcome: EngineOutcome) -> None:
         client = self.client
-        baseline_overrides: Dict[str, Any] = {}
-        # 基线：原始请求重复 3 次
-        baseline = collect_baseline(
-            client, template, overrides=baseline_overrides,
-            samples=int(self.limits.get("baseline_samples", 3)),
-        )
+        # 基线按“模板”缓存：同一表单的多个参数共用同一组基线采样，
+        # 避免 8 个参数把完全相同的原始请求重发 24 次、白白消耗预算。
+        cache_key = "|".join([
+            template.method.upper(), template.url, template.body or "",
+            ",".join(f"{k}={v}" for k, v in sorted(template.headers.items())),
+        ])
+        baseline = self._baseline_cache.get(cache_key)
+        if baseline is None:
+            baseline = collect_baseline(
+                client, template, overrides={},
+                samples=int(self.limits.get("baseline_samples", 3)),
+            )
+            if baseline.ok:
+                self._baseline_cache[cache_key] = baseline
         # 基线失败不再中断整轮：记录为“无法判断”而不是抛错，
         # 否则一个坏输入点会连带跳过其余可测点。
         if not baseline.ok:
@@ -459,11 +668,21 @@ class ScannerEngine:
         probe_prefix = f"{param.location.value}-{param.name}"
 
         for module in self.modules:
+            module_cls = plugin_class(module)
+            if module_cls is not None and getattr(module_cls, "task_level", False):
+                continue
             if self.cancelled():
                 raise TaskCancelled("cancelled")
             if client.remaining_budget() <= 0:
                 raise BudgetExhausted("budget exhausted")
-            plugin = get_plugin(module, **({"browser": self.browser} if module == "xss" else {}))
+            plugin_kwargs: Dict[str, Any] = {}
+            if module == "xss":
+                plugin_kwargs["browser"] = self.browser
+            elif module == "ssrf":
+                plugin_kwargs["callback"] = self._ensure_callback()
+                plugin_kwargs["oob"] = build_oob_provider(
+                    self.limits.get("oob"), self.callback)
+            plugin = get_plugin(module, **plugin_kwargs)
             ctx = ScanContext(
                 task_id=self.task_id,
                 target_scope=self.scope,

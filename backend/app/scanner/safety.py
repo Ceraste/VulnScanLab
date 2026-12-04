@@ -43,8 +43,25 @@ SENSITIVE_FIELD_RE = re.compile(
 )
 
 
+# 即使勾选“允许写操作”，也不应自动探测的端点：改密码/改角色/重置二次验证等。
+# 这类请求一旦被注入探测命中，会直接锁死账号或破坏权限，无法自动恢复。
+# 确实需要时，必须在 allowed_stateful_paths 里逐条显式放行。
+HARD_DENY_PATH_RE = re.compile(
+    r"/(?:password|passwd|pwd|change-?password|reset-?password|"
+    r"2fa|mfa|otp|verify-?code|backup-?codes|"
+    r"role|roles|permission|permissions|grant|revoke|privilege|privileges)"
+    r"(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
 class StateChangingBlocked(Exception):
     """拦截了一次可能产生副作用的探测请求。"""
+
+
+def is_hard_denied(url: str) -> bool:
+    """凭据/权限类端点：默认任何模式下都不探测。"""
+    return bool(HARD_DENY_PATH_RE.search(path_of(url)))
 
 
 def normalize_prefixes(prefixes: Optional[Iterable[str]]) -> Tuple[str, ...]:

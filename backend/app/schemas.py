@@ -88,6 +88,29 @@ class LoginConfigIn(BaseModel):
     capture_headers: List[str] = Field(default_factory=list)
 
 
+class UploadConfigIn(BaseModel):
+    """文件上传检测策略：业务允许的类型 + 结果位置 + 清理方式。"""
+    allowed_extensions: List[str] = Field(default_factory=list)
+    blocked_extensions: List[str] = Field(default_factory=list)
+    field: str = ""
+    result_url_template: str = ""      # 如 /uploads/{name}
+    cleanup_url_template: str = ""     # 如 /file/delete?name={name}
+    cleanup_method: str = "GET"
+    failure_markers: List[str] = Field(default_factory=list)
+    success_markers: List[str] = Field(default_factory=list)   # “上传成功”类提示，优先于失败标记
+
+
+class CsrfConfigIn(BaseModel):
+    """CSRF 检测：读取状态的地址 + 可恢复的探针字段。"""
+    read_url: str = ""
+    probe_field: str = ""
+    probe_value_template: str = "vs-{token}@example.test"
+    restore_value: str = ""
+    token_field: str = ""
+    origin: str = "https://evil.example"
+    append_only: bool = False          # 追加型接口（发布/留言）：无法自动恢复测试数据
+
+
 class LimitsIn(BaseModel):
     rate_per_second: Optional[float] = None
     crawl_depth: Optional[int] = None
@@ -99,6 +122,22 @@ class LimitsIn(BaseModel):
     login: Optional[LoginConfigIn] = None
     max_consecutive_failures: Optional[int] = None
     render_js: Optional[bool] = None   # 用浏览器渲染后再采集（SPA 站点）
+    upload: Optional[UploadConfigIn] = None
+    csrf: Optional[CsrfConfigIn] = None
+    ssrf_wait_seconds: Optional[float] = None
+    connect_timeout: Optional[float] = None
+    read_timeout: Optional[float] = None
+    max_params_per_page: Optional[int] = None
+    sqli_max_styles: Optional[int] = None
+    sqli_time_based: Optional[bool] = None
+    sqli_time_delay: Optional[float] = None
+    xss_dom: Optional[bool] = None
+    # 存储型 XSS：提交 → 回读 → 浏览器执行验证
+    xss_stored: Optional[bool] = None
+    xss_stored_read_path: Optional[str] = None
+    oob: Optional[Dict[str, Any]] = None             # 带外检测（SSRF 回连）配置
+    accounts: Optional[List[Dict[str, Any]]] = None  # 多账号：name/username/password/primary/anonymous
+    authz: Optional[Dict[str, Any]] = None           # 越权比对：max_endpoints / similarity_threshold
     # 副作用控制：默认只探测幂等请求；写操作需显式放行
     allow_stateful: Optional[bool] = None
     allowed_stateful_paths: Optional[List[str]] = None
@@ -115,7 +154,7 @@ class TaskCreate(BaseModel):
     @field_validator("modules")
     @classmethod
     def _known_modules(cls, value: List[str]) -> List[str]:
-        known = {"sqli", "xss", "upload", "csrf", "ssrf"}
+        known = {"sqli", "xss", "upload", "csrf", "ssrf", "authz"}
         unknown = [m for m in value if m not in known]
         if unknown:
             raise ValueError(f"unknown modules: {unknown}")

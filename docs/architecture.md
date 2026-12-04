@@ -111,3 +111,82 @@ class Plugin:
 - 响应片段在报告与前端均以**转义文本**呈现（Jinja2 `autoescape` + 前端 `{{ }}`/`<pre>`）。
 - 请求摘要中对 `Cookie/Authorization/X-Api-Key/Set-Cookie` 一律替换为 `***redacted***`。
 - API 的 `TargetOut` 只返回 `session_header_names`，不回传值。
+
+## 9. 上传 / CSRF / SSRF 判定
+
+### 9.1 文件上传
+
+1. 用业务允许的类型做一次基线上传，确认接口可用；
+2. 用明确不允许的类型（`.php`/`.jsp` 等）上传，观察是否被接受；
+3. 若配置了结果地址，回读文件并核对唯一标记，确认「已落地且可访问」；
+4. 配置了清理接口则自动清理并记录状态；
+5. 分级：可访问 → `upload.type_bypass`（high）；仅被接受 → `upload.type_accepted`（medium）。
+
+### 9.2 CSRF
+
+1. 读取业务状态（`read_url`）；
+2. 移除防 CSRF 令牌，并携带跨站 `Origin/Referer` 提交一次可恢复的修改；
+3. 复查状态，只有探针值真的出现在状态页才确认；
+4. 无论结果如何都尝试恢复原值并记录；
+5. 仅「没有 Token」或「返回 200」不构成结论。
+
+### 9.3 SSRF
+
+1. 仅对 URL 语义的参数（名称或取值像 URL）探测；
+2. 每个探测生成独立 token，构造回调地址交给目标；
+3. 回调服务记录来源、路径与 UA；收到本次 token 才确认；
+4. 探测由 HTTP 客户端发起，不使用浏览器，避免浏览器自行加载造成误判；
+5. 回调只监听回环地址，远程目标返回 unsupported 并说明原因。
+
+
+## 10. 第二轮工程改造（对照评审意见）
+
+### 10.1 逻辑闭环修复
+
+- **JSON 变异**：`mutate.set_json_path` 按 `a.b[0].c` 路径就地修改，支持任意层级、
+  数字/布尔类型保留；非严格 JSON 退回文本替换。引擎会把 JSON 报文拆成全部标量路径。
+- **会话刷新同步**：`HttpClient` 刷新成功后回调 `engine._sync_browser_session`，
+  浏览器侧 Cookie 随之更新，避免 Playwright 继续使用过期会话。
+- **DOM 线索去重**：`_dom_hint` 复用首次探测响应，不再重复请求。
+- **报告目录鉴权**：令牌中间件同时覆盖 `/api` 与 `/reports`。
+- **取消信号**：Worker 心跳线程顺带把 `cancel_requested` 同步到内存 `Event`，
+  每个请求不再查库。
+- **基线缓存**：按模板缓存基线采样，同一表单多个参数不再重复采样。
+
+### 10.2 动态内容脱噪
+
+- `extract_dynamic_tokens` 用多次采样做片段级 diff，并扩展到完整词；
+  `mask_noise` 额外覆盖时间戳、uuid、长随机串；
+- 稳定性判定基于脱噪后的 Jaccard 相似度（长页面 O(n)）；
+- SQL 布尔比较同时应用掩码，真实站点的时间戳/随机推荐不再导致“无法判断”。
+
+### 10.3 覆盖面升级
+
+- **动态爬虫**：`browser.crawl_page` 监听 `xhr/fetch`，抓取 Method/URL/Headers/Body，
+  转为请求模板（JSON 报文自动拆解嵌套路径）；`structural_key` 把数字段与 uuid 归并去重。
+- **接口导入**：`POST /api/import/openapi|har` 把接口文档/抓包转成 `request_templates`。
+- **DOM XSS**：`verify_dom_sink` 注入 init script 劫持危险 Sink，标记流入即确认；
+  再按 Sink 类型构造执行 payload 尝试升级为 high。
+- **SSRF OOB**：`OOBProvider` 抽象，本地 `CallbackServer` 或外部反连平台
+  （`base_url` + `poll_url`），远程目标因此可用。
+- **CSRF SameSite**：解析 Set-Cookie 或读取配置；Lax/Strict 下跨站不可复现，
+  只保留线索，避免误报。
+- **时间盲注**：新增引号闭合、MSSQL `WAITFOR`、PostgreSQL，并用 0/半/全延迟三点
+  做线性校验 + 两次复测。
+
+
+## 11. 多账号越权检测（authz）
+
+- **账号解析**：`engine._parse_accounts()` 读 `limits.accounts`；每个账号带
+  `level`（high/medium/low），**权限最高者作为主账号**（同级取第一个）；
+  显式 `limits.login` 优先作为主账号。
+- **会话**：主账号沿用现有 `AuthSession`；仅**权限低于主账号**的账号会建立会话参与比对
+  （登录失败只记录，不阻断扫描）。匿名身份能力保留在 API 层，界面不提供。
+- **请求隔离**：`HttpClient.request_as(headers, ...)` 临时以指定会话发送请求，
+  不合并主会话，也不触发主会话刷新。
+- **端点筛选**：只比对敏感端点（管理类路径关键词，或带 `id/uid/order_id` 等对象参数）；
+  公告、文件列表等公共页面不参与，避免把共享页面报成越权。
+- **比对**：先由主账号取一次内容，再用每个次级账号重放；正文规范化后用字符级相似度
+  （小页面）或 Jaccard（长页面），≥ 阈值且状态 200 且非登录页才判定。
+- **产出**：`authz.unauthenticated_access`（匿名可读）、`authz.cross_account_access`（跨账号可读），
+  附账号名、相似度与响应片段作为证据。

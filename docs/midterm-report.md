@@ -75,7 +75,7 @@
 - 修复页面：参数化与输出编码页面均无 confirmed 发现。
 - CSP 页面：lead/low，记录完整 `Content-Security-Policy` 头。
 
-完整用例与统计见 `docs/test-cases.md`（12 类用例，27 项自动化测试全部通过）。
+完整用例与统计见 `docs/test-cases.md`（12 类用例，96 项自动化测试全部通过）。
 
 ## 6. 局限
 

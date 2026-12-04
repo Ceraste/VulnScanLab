@@ -372,6 +372,24 @@ def get_report_file(task_id: str, db: Session = Depends(get_db)) -> JSONResponse
 
 
 # ------------------------------------------------------------------ misc
+@router.post("/import/openapi")
+def import_openapi(payload: Dict[str, Any], base_url: str = Query("")) -> Dict[str, Any]:
+    """把 OpenAPI 文档转成请求模板（用于创建任务时的 request_templates）。"""
+    from ..scanner.importers import from_openapi
+
+    templates = from_openapi(payload, base_url)
+    return {"count": len(templates), "templates": templates}
+
+
+@router.post("/import/har")
+def import_har(payload: Dict[str, Any], base_url: str = Query("")) -> Dict[str, Any]:
+    """把浏览器导出的 HAR 转成请求模板。"""
+    from ..scanner.importers import from_har
+
+    templates = from_har(payload, base_url)
+    return {"count": len(templates), "templates": templates}
+
+
 @router.get("/plugins", response_model=List[PluginInfo])
 def list_plugins() -> List[PluginInfo]:
     out: List[PluginInfo] = []

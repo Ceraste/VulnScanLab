@@ -120,13 +120,18 @@ def test_sqli_unrelated_500_not_confirmed(client, lab_server):
         assert res.findings[0].status.value == "lead"
 
 
-def test_sqli_noise_baseline_unstable(client, lab_server):
+def test_sqli_noise_page_masked_and_not_false_positive(client, lab_server):
+    """含时间戳/随机内容的页面：动态脱噪后基线应稳定，但不能因此产生误报。
+
+    该页面本身不随查询变化，属于“噪声大但不可注入”，修复前会放弃判定，
+    修复后应能稳定判定并保持无确认发现。
+    """
     res, baseline = _run_plugin(client, f"{lab_server}/sqli/noise?q=hello", "q",
                                ParamLocation.QUERY, "sqli")
-    if baseline.stable:
-        pytest.skip("noise page happened to be stable in this sample")
+    assert baseline.dynamic_tokens, "应识别出动态噪声片段"
+    assert baseline.stable, f"脱噪后基线应稳定：{baseline.summary()}"
     confirmed = [f for f in res.findings if f.status.value == "confirmed"]
-    assert not confirmed, "unstable baseline must not yield confirmed boolean SQLi"
+    assert not confirmed, "噪声页面不得产生确认的 SQL 注入"
 
 
 # ---------------------------------------------------------------- XSS

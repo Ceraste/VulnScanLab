@@ -11,14 +11,14 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
 
 from .auth import AuthSession, detect_session_expiry, merge_session_headers
 from .models import HTTPResponse, RequestTemplate
-from .safety import StateChangingBlocked, classify, normalize_prefixes
+from .safety import StateChangingBlocked, classify, is_allowlisted, is_hard_denied, normalize_prefixes
 
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
@@ -179,6 +179,7 @@ class HttpClient:
         retry_backoff: float = 0.6,
         block_stateful: bool = True,
         allowed_stateful_prefixes: Optional[Iterable[str]] = None,
+        on_session_refresh: Optional[Callable[[Dict[str, str]], None]] = None,
     ) -> None:
         self.scope = scope
         self.session_headers = dict(session_headers or {})
@@ -188,6 +189,8 @@ class HttpClient:
         self.block_stateful = bool(block_stateful)
         self.allowed_stateful_prefixes = normalize_prefixes(allowed_stateful_prefixes)
         self.blocked_stateful: List[str] = []
+        self.on_session_refresh = on_session_refresh
+        self._session_override: Optional[Dict[str, str]] = None
         self.rate_limiter = RateLimiter(rate_per_second)
         self.base_interval = self.rate_limiter.interval
         self.timeout = httpx.Timeout(connect=connect_timeout, read=read_timeout,
@@ -263,6 +266,11 @@ class HttpClient:
         except Exception:
             return False
         self.session_refreshes += 1
+        if self.on_session_refresh is not None:
+            try:
+                self.on_session_refresh(self.session_header_snapshot())
+            except Exception:
+                pass
         return True
 
     def _throttle(self) -> None:
@@ -293,6 +301,14 @@ class HttpClient:
         if self.cancelled():
             raise TaskCancelled("task cancelled")
 
+        # 凭据/权限类端点：即使 block_stateful=False（允许写操作）也要拦，
+        # 除非该路径在 allowed_stateful_prefixes 中显式放行。
+        if is_hard_denied(url) and not is_allowlisted(url, self.allowed_stateful_prefixes):
+            self.blocked_stateful.append(f"{method.upper()} {url}: hard-denied credential endpoint")
+            raise StateChangingBlocked(
+                f"{method.upper()} {url} blocked: 凭据/权限类端点默认禁止探测，"
+                f"如确需测试请在 allowed_stateful_paths 显式放行")
+
         if self.block_stateful:
             field_names = list((data or {}).keys()) if isinstance(data, dict) else []
             if isinstance(params, dict):
@@ -307,7 +323,8 @@ class HttpClient:
         hops = 0
         started = time.monotonic()
         attempt = 0
-        session_refreshed = False
+        # 用指定会话（越权比对/匿名探测）时不触发主会话刷新
+        session_refreshed = self._session_override is not None
 
         while True:
             if not self.scope.allows(current_url):
@@ -318,7 +335,10 @@ class HttpClient:
             if self.cancelled():
                 raise TaskCancelled("task cancelled")
 
-            merged_headers = merge_session_headers(self.session_header_snapshot(), headers or {})
+            base_headers = (self._session_override
+                            if self._session_override is not None
+                            else self.session_header_snapshot())
+            merged_headers = merge_session_headers(base_headers, headers or {})
 
             with self._lock:
                 self.request_count += 1
@@ -416,6 +436,20 @@ class HttpClient:
             url=url,
             content_type=resp.headers.get("content-type", ""),
         )
+
+    def request_as(self, session_headers: Optional[Dict[str, str]], method: str, url: str,
+                   **kwargs: Any) -> HTTPResponse:
+        """以指定会话头发送请求（不合并主会话）。
+
+        session_headers 为 None 表示匿名；空 dict 也表示不带 Cookie。
+        仅用于只读的越权比对。
+        """
+        previous = self._session_override
+        self._session_override = dict(session_headers or {})
+        try:
+            return self.request(method, url, **kwargs)
+        finally:
+            self._session_override = previous
 
     # -- 便捷方法 --------------------------------------------------------
     def replay(self, template: RequestTemplate, *, overrides: Optional[Dict[str, Any]] = None,

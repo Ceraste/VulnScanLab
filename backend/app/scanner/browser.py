@@ -16,6 +16,44 @@ from urllib.parse import urlsplit
 
 from .http_client import ScopeLimits
 
+DOM_SINK_HOOK = """
+(() => {
+  const report = (sink, value) => {
+    try {
+      const hits = window.__vulnscan_hits || (window.__vulnscan_hits = []);
+      hits.push({ sink: String(sink), value: String(value === undefined ? '' : value).slice(0, 500) });
+    } catch (e) {}
+  };
+  try {
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+    if (desc && desc.set) {
+      Object.defineProperty(Element.prototype, 'innerHTML', {
+        configurable: true,
+        get: desc.get,
+        set: function (v) { report('innerHTML', v); return desc.set.call(this, v); },
+      });
+    }
+  } catch (e) {}
+  try {
+    const origWrite = document.write.bind(document);
+    document.write = function (...args) { report('document.write', args.join('')); return origWrite(...args); };
+  } catch (e) {}
+  try {
+    const origEval = window.eval;
+    window.eval = function (code) { report('eval', code); return origEval(code); };
+  } catch (e) {}
+  try {
+    const origAssign = location.assign.bind(location);
+    location.assign = function (u) { report('location.assign', u); return origAssign(u); };
+  } catch (e) {}
+  try {
+    const origReplace = location.replace.bind(location);
+    location.replace = function (u) { report('location.replace', u); return origReplace(u); };
+  } catch (e) {}
+})();
+"""
+
+
 
 @dataclass
 class BrowserResult:
@@ -135,11 +173,12 @@ class BrowserValidator:
             if k.lower() not in ("cookie", "host", "content-length", "accept-encoding")
         }
 
-    # -- 采集：渲染动态页面 ----------------------------------------------
-    def crawl_page(self, url: str) -> Optional[Tuple[str, str, List[str]]]:
-        """用浏览器渲染页面，返回 (最终 URL, HTML, 链接列表)。
+# -- 采集：渲染动态页面 ----------------------------------------------
+    def crawl_page(self, url: str) -> Optional[Tuple[str, str, List[str], List[Dict[str, Any]]]]:
+        """用浏览器渲染页面，返回 (最终 URL, HTML, 链接列表, 捕获的 XHR/fetch 请求)。
 
-        SPA / 前端路由站点在静态 HTML 里没有链接与表单，需要渲染后再采集。
+        SPA / 前端路由站点在静态 HTML 里没有链接与表单，需要渲染后再采集；
+        同时监听页面发出的 XHR/fetch，拿到前后端分离应用真正的 API 输入点。
         """
         with self._lock:
             if not self.scope.allows(url):
@@ -172,12 +211,31 @@ class BrowserValidator:
                 context.route("**/*", _route)
                 page = context.new_page()
                 page.set_default_navigation_timeout(self.timeout_ms)
+
+                captured: List[Dict[str, Any]] = []
+
+                def _on_request(req) -> None:
+                    try:
+                        if req.resource_type not in ("xhr", "fetch"):
+                            return
+                        if not self.scope.allows(req.url):
+                            return
+                        captured.append({
+                            "method": req.method,
+                            "url": req.url,
+                            "headers": dict(req.headers),
+                            "post_data": req.post_data or "",
+                        })
+                    except Exception:
+                        pass
+
+                page.on("request", _on_request)
                 page.goto(url, wait_until="networkidle")
                 page.wait_for_timeout(300)
                 html = page.content()
                 final_url = page.url
                 links = self._collect_rendered_links(page, final_url)
-                return final_url, html, links
+                return final_url, html, links, captured
             except Exception:
                 return None
             finally:
@@ -208,6 +266,73 @@ class BrowserValidator:
                 seen.add(absolute)
                 out.append(absolute)
         return out
+
+
+    # -- DOM XSS：Sink Hook ----------------------------------------------
+    def verify_dom_sink(self, url: str, token: str) -> Dict[str, Any]:
+        """加载页面并 Hook innerHTML/document.write/eval/location，检查标记是否流入 Sink。
+
+        返回 {"hit": bool, "sinks": [...], "page_url": str, "error": str}。
+        """
+        with self._lock:
+            result: Dict[str, Any] = {"hit": False, "sinks": [], "page_url": "", "error": ""}
+            if not self.scope.allows(url):
+                result["error"] = "scope violation"
+                return result
+            try:
+                self._ensure_browser()
+            except BrowserUnavailable as exc:
+                result["error"] = str(exc)
+                return result
+
+            hits: List[Dict[str, str]] = []
+            context = None
+            try:
+                context = self._browser.new_context(
+                    ignore_https_errors=True,
+                    extra_http_headers=self._extra_headers(),
+                    user_agent="VulnScanLab/0.1 (authorized-research)",
+                    proxy={"server": self.proxy} if self.proxy else None,
+                )
+                cookies = self._cookies_for(url)
+                if cookies:
+                    context.add_cookies(cookies)
+                context.add_init_script(DOM_SINK_HOOK)
+
+                def _route(route) -> None:
+                    try:
+                        if self.scope.allows(route.request.url):
+                            route.continue_()
+                        else:
+                            route.abort()
+                    except Exception:
+                        pass
+
+                context.route("**/*", _route)
+                page = context.new_page()
+                page.set_default_timeout(self.timeout_ms)
+                page.goto(url, wait_until="load")
+                page.wait_for_timeout(800)
+                result["page_url"] = page.url
+                try:
+                    collected = page.evaluate("() => window.__vulnscan_hits || []")
+                    if isinstance(collected, list):
+                        hits.extend(h for h in collected if isinstance(h, dict))
+                except Exception:
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+
+            matched = [h for h in hits if token and token in h.get("value", "")]
+            result["sinks"] = matched[:5]
+            result["hit"] = bool(matched)
+            return result
 
     # -- 验证入口 --------------------------------------------------------
     def verify_get(self, url: str, token: str, click_trigger: bool = False) -> BrowserResult:

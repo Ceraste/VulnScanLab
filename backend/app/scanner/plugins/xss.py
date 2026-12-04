@@ -224,17 +224,19 @@ class XSSPlugin(Plugin):
             result.error = resp.error
             return result
 
-        positions = find_all(resp.text, marker, limit=3)
         evidence: List[EvidenceRecord] = []
+        # 存储型优先：POST 接口的响应常常直接重渲染“刚刚写入”的数据，
+        # 若先走反射分支会把持久化内容误报成反射型。显式开启时才执行。
+        if bool(ctx.limits.get("xss_stored")) and template.method.upper() == "POST":
+            stored = self._stored_check(ctx, template, param, resp, evidence, result)
+            if stored is not None:
+                result.findings = [stored]
+                ctx.evidence_store.extend(evidence)
+                return result
+
+        positions = find_all(resp.text, marker, limit=3)
         if not positions:
-            # 存储型：提交接口通常不回显，必须在“无反射”分支里先试（显式开启才执行）
-            if bool(ctx.limits.get("xss_stored")) and template.method.upper() == "POST":
-                stored = self._stored_check(ctx, template, param, resp, evidence, result)
-                if stored is not None:
-                    result.findings = [stored]
-                    ctx.evidence_store.extend(evidence)
-                    return result
-            return self._dom_hint(ctx, result, marker)
+            return self._dom_hint(ctx, result, marker, resp.text or "")
 
         # 非 HTML 响应里的字符串反射不构成 XSS
         if "html" not in (resp.content_type or "").lower():
@@ -331,7 +333,7 @@ class XSSPlugin(Plugin):
             if executed:
                 break
 
-        # ---- 存储型（显式开启；反射未执行时再试一次回读） ---------------
+        # ---- 存储型兜底（首轮回读未命中时再试一次） ---------------------
         if (not executed and bool(ctx.limits.get("xss_stored"))
                 and template.method.upper() == "POST"):
             stored = self._stored_check(ctx, template, param, resp, evidence, result)
@@ -450,49 +452,146 @@ class XSSPlugin(Plugin):
             template.source_url or "", param.name, payload, token, template.url)
 
     # ------------------------------------------------------------------
-    def _dom_hint(self, ctx: ScanContext, result: PluginResult, marker: str) -> PluginResult:
-        """没有 HTML 反射时，判断参数名是否只出现在内联脚本里（疑似 DOM XSS）。"""
+    def _dom_hint(self, ctx: ScanContext, result: PluginResult, marker: str,
+                  text: str) -> PluginResult:
+        """没有 HTML 反射时，判断参数值是否流向 DOM Sink（疑似 DOM XSS）。
+
+        先静态判断参数名是否出现在内联脚本中；若浏览器可用且允许，
+        再用 init script Hook innerHTML / document.write / eval / location，
+        看到本次标记真正流入 Sink 才升级为确认，否则仍只给线索。
+        """
         template, param, client = ctx.request_template, ctx.parameter, ctx.session
-        resp = client.replay(template, overrides=build_overrides(template, param, marker))
-        result.requests_made += 1
-        text = resp.text or ""
         script_chunks = re.findall(r"<script[^>]*>(.*?)</script>", text, re.S | re.I)
-        if any(param.name in chunk for chunk in script_chunks):
-            evidence = [EvidenceRecord(
-                probe_id=f"xss-dom-{param.name}-{_uniq()}",
-                kind="http",
-                label="疑似 DOM XSS（参数名出现在内联脚本中）",
-                request_summary=client.summarize(
-                    template, build_overrides(template, param, marker)),
-                response_snippet=text[:800],
-                diff_summary=f"参数名 {param.name!r} 出现在内联脚本里，但标记未在 HTML 中反射",
-                extra={"marker": marker},
-            )]
+        if not any(param.name in chunk for chunk in script_chunks):
+            return result
+
+        evidence = [EvidenceRecord(
+            probe_id=f"xss-dom-{param.name}-{_uniq()}",
+            kind="http",
+            label="疑似 DOM XSS（参数名出现在内联脚本中）",
+            request_summary=client.summarize(
+                template, build_overrides(template, param, marker)),
+            response_snippet=text[:800],
+            diff_summary=f"参数名 {param.name!r} 出现在内联脚本里，但标记未在 HTML 中反射",
+            extra={"marker": marker},
+        )]
+
+        sink_hit = None
+        executed = False
+        sink_token = ""
+        target_url = ""
+        if (self.browser is not None and ctx.limits.get("xss_dom", True)
+                and template.method.upper() == "GET"):
+            target_url = self._get_url_with_payload(template, param, marker)
+            sink = self.browser.verify_dom_sink(target_url, marker)
+            if sink.get("hit"):
+                sink_hit = sink
+                evidence.append(EvidenceRecord(
+                    probe_id=f"xss-dom-sink-{param.name}-{_uniq()}",
+                    kind="browser",
+                    label="DOM Sink 命中（标记流入危险 Sink）",
+                    request_summary={"url": target_url},
+                    response_snippet="",
+                    diff_summary="；".join(f"{h['sink']}: {h['value'][:120]}"
+                                           for h in sink.get("sinks", [])),
+                    extra={"sinks": sink.get("sinks", []), "page_url": sink.get("page_url", "")},
+                ))
+                # 针对命中的 Sink 构造可执行 payload，尝试升级为“已执行”
+                sink_name = sink["sinks"][0]["sink"]
+                sink_token = _token(10)
+                cb = f"__vulnscan_report('{sink_token}')"
+                if sink_name in ("innerHTML", "document.write"):
+                    payload = f"<img src=x onerror=\"{cb}\">"
+                elif sink_name == "eval":
+                    payload = cb
+                else:
+                    payload = f"javascript:{cb}"
+                exec_url = self._get_url_with_payload(template, param, payload)
+                exec_res = self.browser.verify_get(exec_url, sink_token)
+                executed = bool(exec_res.executed)
+                evidence.append(EvidenceRecord(
+                    probe_id=f"xss-dom-exec-{param.name}-{_uniq()}",
+                    kind="browser",
+                    label="DOM XSS 执行尝试",
+                    request_summary={"url": exec_url},
+                    response_snippet="",
+                    diff_summary=(f"sink={sink_name} payload={payload} "
+                                  f"executed={executed}"),
+                    extra={"sink": sink_name, "payload": payload,
+                           **exec_res.summary()},
+                ))
+
+        if sink_hit:
             result.findings = [FindingRecord(
-                rule_id="xss.dom_lead",
+                rule_id="xss.dom_executed" if executed else "xss.dom_sink",
                 category="xss",
-                title="疑似 DOM 型 XSS（未验证）",
+                title=("DOM 型 XSS（已确认执行）" if executed
+                       else "DOM 型 XSS（标记流入危险 Sink）"),
                 url=template.url,
                 method=template.method,
                 parameter_location=param.location,
                 parameter_name=param.name,
-                severity=Severity.MEDIUM,
-                confidence=Confidence.LOW,
-                status=FindingStatus.LEAD,
+                severity=Severity.HIGH if executed else Severity.MEDIUM,
+                confidence=Confidence.HIGH if executed else Confidence.MEDIUM,
+                status=FindingStatus.CONFIRMED,
                 remediation=_REMEDIATION_XSS,
                 detail={
                     "context": "dom",
                     "marker": marker,
-                    "unsupported_reason": "参数值仅出现在内联脚本中，当前版本不做 DOM 污点分析",
+                    "sinks": sink_hit.get("sinks", []),
+                    "executed": executed,
+                    "page_url": sink_hit.get("page_url", ""),
+                    "token": sink_token,
+                    "note": ("标记通过前端脚本流入 innerHTML/document.write 等 Sink"
+                             + ("，并成功执行" if executed else "；执行未确认，可能被编码或条件限制")),
                 },
                 evidence=evidence,
             )]
-            result.status = ModuleStatus.PARTIAL
-            result.unsupported_reason = "疑似 DOM XSS，未做运行时验证"
+            if not executed:
+                result.status = ModuleStatus.PARTIAL
             ctx.evidence_store.extend(evidence)
+            return result
+
+        result.findings = [FindingRecord(
+            rule_id="xss.dom_lead",
+            category="xss",
+            title="疑似 DOM 型 XSS（未验证）",
+            url=template.url,
+            method=template.method,
+            parameter_location=param.location,
+            parameter_name=param.name,
+            severity=Severity.MEDIUM,
+            confidence=Confidence.LOW,
+            status=FindingStatus.LEAD,
+            remediation=_REMEDIATION_XSS,
+            detail={
+                "context": "dom",
+                "marker": marker,
+                "unsupported_reason": (
+                    "参数名出现在内联脚本中，但未观察到标记流入 DOM Sink"
+                    if self.browser is not None else
+                    "参数值仅出现在内联脚本中，当前无浏览器可用，未做运行时验证"
+                ),
+            },
+            evidence=evidence,
+        )]
+        result.status = ModuleStatus.PARTIAL
+        result.unsupported_reason = "疑似 DOM XSS，未取得运行时证据"
+        ctx.evidence_store.extend(evidence)
         return result
 
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _get_url_with_payload(template, param, payload: str) -> str:
+        from urllib.parse import urlencode, urlsplit, urlunsplit
+
+        params = {p.name: p.original_value for p in template.parameters
+                  if p.location == ParamLocation.QUERY}
+        params[param.name] = payload
+        parsed = urlsplit(template.url)
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path,
+                           urlencode(params), ""))
+
+
     def _stored_check(self, ctx: ScanContext, template, param, first_resp,
                       evidence: List[EvidenceRecord], result: PluginResult) -> Optional[FindingRecord]:
         """存储型：提交 payload → 回读来源页 → 浏览器确认。
@@ -558,7 +657,6 @@ class XSSPlugin(Plugin):
             },
             evidence=evidence,
         )
-
 
 _REMEDIATION_XSS = (
     "对输出进行上下文相关的编码（HTML 文本用 HTML 实体编码，属性用属性编码，"

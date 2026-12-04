@@ -60,4 +60,4 @@ def available_plugins() -> List[str]:
 
 
 def load_builtin_plugins() -> None:
-    from . import csrf, sqli, ssrf, upload, xss  # noqa: F401  注册副作用
+    from . import authz, csrf, sqli, ssrf, upload, xss  # noqa: F401  注册副作用

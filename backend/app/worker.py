@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Dict, Optional
 
 from sqlalchemy import update
 
@@ -40,6 +40,7 @@ class Worker:
         self._cancel_flag = threading.Event()
         self._current_task_id: Optional[str] = None
         self.cancel_reason = ""
+        self._cancel_events: Dict[str, threading.Event] = {}
 
     # -- 控制 ------------------------------------------------------------
     def stop(self) -> None:
@@ -119,25 +120,34 @@ class Worker:
 
     # -- 取消检查 --------------------------------------------------------
     def _make_cancel_signal(self, task_id: str):
+        """取消信号只读内存事件，避免每次发包都查一次 SQLite。
+
+        事件由心跳线程按固定间隔从数据库同步（见 _heartbeat_loop）。
+        """
+        event = self._cancel_events.setdefault(task_id, threading.Event())
+
         def check() -> bool:
             if self._cancel_flag.is_set():
                 self.cancel_reason = "worker_stop_flag"
                 return True
-            with SessionLocal() as db:
-                row = db.get(orm.ScanTask, task_id)
-                if row and row.status == "cancel_requested":
-                    self.cancel_reason = "api_cancel_requested"
-                    return True
+            if event.is_set():
+                self.cancel_reason = self.cancel_reason or "api_cancel_requested"
+                return True
             return False
         return check
 
     def _heartbeat_loop(self, task_id: str) -> threading.Event:
         stop = threading.Event()
+        cancel_event = self._cancel_events.setdefault(task_id, threading.Event())
 
         def beat() -> None:
             while not stop.is_set():
                 try:
                     with SessionLocal() as db:
+                        # 一次连接同时完成：心跳写入 + 取消状态同步
+                        row = db.get(orm.ScanTask, task_id)
+                        if row is not None and row.status == "cancel_requested":
+                            cancel_event.set()
                         db.execute(
                             update(orm.ScanTask)
                             .where(orm.ScanTask.id == task_id)
@@ -156,6 +166,7 @@ class Worker:
     def _execute(self, task_id: str) -> None:
         self._current_task_id = task_id
         self.cancel_reason = ""
+        self._cancel_events: Dict[str, threading.Event] = {}
         print(f"[worker] executing task {task_id}", flush=True)
         hb_stop = self._heartbeat_loop(task_id)
         engine: Optional[ScannerEngine] = None
@@ -232,6 +243,7 @@ class Worker:
             if engine is not None:
                 engine.close()
             hb_stop.set()
+            self._cancel_events.pop(task_id, None)
             self._current_task_id = None
 
     def _update_progress(self, task_id: str, payload: dict) -> None:

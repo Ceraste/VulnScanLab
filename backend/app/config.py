@@ -38,6 +38,9 @@ DEFAULT_LIMITS: Dict[str, Any] = {
     "allowed_stateful_paths": [],      # 写操作路径白名单（前缀匹配）
     "proxy": "",                       # 显式代理，不读取系统代理
     "login": None,                     # 自动登录配置，见 scanner/auth.py
+    "ssrf_wait_seconds": 3.0,          # SSRF 探测等待回调的时间
+    "upload": None,                    # 文件上传策略配置
+    "csrf": None,                      # CSRF 检测配置
 }
 
 # 浏览器验证可选开关（无 Chromium 时自动降级为“反射线索”）

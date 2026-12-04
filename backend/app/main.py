@@ -48,7 +48,8 @@ API_TOKEN = os.environ.get("VULNSCAN_API_TOKEN", "")
 
 @app.middleware("http")
 async def _token_guard(request, call_next):
-    if API_TOKEN and request.url.path.startswith("/api") and request.url.path != "/api/health":
+    guarded = request.url.path.startswith("/api") or request.url.path.startswith("/reports")
+    if API_TOKEN and guarded and request.url.path != "/api/health":
         if request.headers.get("x-api-token") != API_TOKEN:
             return JSONResponse({"detail": "invalid api token"}, status_code=401)
     return await call_next(request)
@@ -87,8 +88,21 @@ def root() -> PlainTextResponse:
 # 报告文件下载（生成后的 HTML）
 app.mount("/reports", StaticFiles(directory=str(REPORT_DIR), check_dir=False), name="reports")
 
-# 前端构建产物
-if FRONTEND_DIST.exists():
-    app.mount("/app", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
-elif STATIC_DIR.exists():
-    app.mount("/app", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+# 前端构建产物：SPA 需要路由回退（/app/targets 这类子路由要回 index.html）
+_FRONTEND_ROOT = FRONTEND_DIST if FRONTEND_DIST.exists() else STATIC_DIR
+
+
+@app.get("/app", include_in_schema=False)
+@app.get("/app/{full_path:path}", include_in_schema=False)
+def _serve_frontend(full_path: str = ""):
+    root = _FRONTEND_ROOT.resolve()
+    if not root.exists():
+        return PlainTextResponse("frontend not built", status_code=404)
+    if full_path:
+        candidate = (root / full_path).resolve()
+        if root in candidate.parents and candidate.is_file():
+            return FileResponse(str(candidate))
+    index = root / "index.html"
+    if index.is_file():
+        return FileResponse(str(index))
+    return PlainTextResponse("frontend not built", status_code=404)

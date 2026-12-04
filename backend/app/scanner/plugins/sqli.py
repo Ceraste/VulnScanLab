@@ -418,21 +418,25 @@ class SQLiPlugin(Plugin):
         return "SQL 注入线索（触发数据库语法错误，未确认）"
 
     @staticmethod
-    def _base_normalized(baseline_text: str) -> str:
-        return normalize_text(baseline_text)
-
-    @staticmethod
-    def _sim_to_base(resp, payload: str, base_norm: str, base_status: int) -> float:
+    def _sim_to_base(resp, payload: str, base_norm: str, base_status: int,
+                     mask=None) -> float:
         """探测响应（去掉自身回显后）与基线的相似度。
 
         不能把基线里的原始值也替换掉：原始值往往同时出现在结果行里
         （例如搜索 laptop 会返回名为 laptop 的记录），替换会污染结果内容。
+        mask：基线的动态噪声掩码，用于把时间戳/随机内容从两侧同时抹掉。
         """
         if resp.status_code != base_status:
             return 0.0
         if not base_norm:
             return 1.0
         norm = normalize_text(strip_echo(resp.text, payload, "<INJ>"))
+        if mask is not None:
+            norm = mask(norm)
+        # 长页面改用 Jaccard 近似，避免全文 SequenceMatcher 的二次复杂度
+        if len(base_norm) + len(norm) > 20000:
+            from ..baseline import shingle_similarity
+            return shingle_similarity(base_norm, norm)
         return text_similarity(base_norm, norm)
 
     def _boolean_verify(self, ctx: ScanContext, template, param, baseline: BaselineSample,
@@ -441,7 +445,7 @@ class SQLiPlugin(Plugin):
         client = ctx.session
         baseline_resp = baseline.representative
         base_text = baseline_resp.text if baseline_resp else ""
-        base_norm = self._base_normalized(base_text)
+        base_norm = baseline.masked_text or normalize_text(base_text)
         base_status = baseline_resp.status_code if baseline_resp else 200
         base_rows = business_rows(base_text)
         prefix = ctx.probe_prefix or param.name
@@ -488,8 +492,10 @@ class SQLiPlugin(Plugin):
             f_status = [r.status_code for _, r in false_resps]
 
             discriminates = (sim_tf <= 0.98) or (t_rows[0] != f_rows[0]) or (t_status[0] != f_status[0])
-            t_sims = [self._sim_to_base(r, p, base_norm, base_status) for p, r in true_resps]
-            f_sims = [self._sim_to_base(r, p, base_norm, base_status) for p, r in false_resps]
+            t_sims = [self._sim_to_base(r, p, base_norm, base_status, baseline.mask)
+                      for p, r in true_resps]
+            f_sims = [self._sim_to_base(r, p, base_norm, base_status, baseline.mask)
+                      for p, r in false_resps]
 
             # 方向判定：必须“一侧贴近基线、另一侧明显偏离”，
             # 且两侧至少拉开 0.08 的相似度差距，避免把轻微差异当成注入证据。
@@ -563,54 +569,81 @@ class SQLiPlugin(Plugin):
     # ------------------------------------------------------------------
     def _time_based(self, ctx: ScanContext, template, param, baseline: BaselineSample,
                     evidence: List[EvidenceRecord], result: PluginResult) -> Optional[Dict[str, Any]]:
-        """时间盲注：仅当显式开启时执行，用 3 秒延迟与 0 秒对照做两次复测。"""
+        """时间盲注：显式开启时执行，用 0 / 半延迟 / 全延迟三点做线性校验。
+
+        覆盖数字上下文、字符串引号闭合、MSSQL WAITFOR；仅当延迟随参数线性增长、
+        且两次复测一致时才确认，降低网络抖动导致的误判。
+        """
         client = ctx.session
         delay = float(ctx.limits.get("sqli_time_delay", 3.0))
+        full = int(delay)
+        half = max(1, full // 2)
         variants = [
-            ("mysql", f" AND SLEEP({int(delay)})", " AND SLEEP(0)"),
-            ("postgresql", f" AND pg_sleep({int(delay)})", " AND pg_sleep(0)"),
+            ("mysql", f" AND SLEEP({full})", f" AND SLEEP({half})", " AND SLEEP(0)"),
+            ("mysql-quoted", f"' AND SLEEP({full})-- ", f"' AND SLEEP({half})-- ",
+             "' AND SLEEP(0)-- "),
+            ("postgresql", f" AND pg_sleep({full})", f" AND pg_sleep({half})", " AND pg_sleep(0)"),
+            ("mssql", f";WAITFOR DELAY '0:0:{full}'-- ", f";WAITFOR DELAY '0:0:{half}'-- ",
+             ";WAITFOR DELAY '0:0:0'-- "),
         ]
         baseline_resp = baseline.representative
         base_status = baseline_resp.status_code if baseline_resp else 200
 
-        for engine, slow, fast in variants:
-            samples = []
+        for engine, slow, mid, fast in variants:
+            samples: List[Dict[str, Any]] = []
+            passed = True
             for repeat in range(2):
-                if ctx.cancelled() or client.remaining_budget() < 6:
+                if ctx.cancelled() or client.remaining_budget() < 8:
+                    passed = False
                     break
-                slow_payload = f"{param.original_value}{slow}"
-                fast_payload = f"{param.original_value}{fast}"
-                slow_resp = client.replay(template, overrides=build_overrides(template, param, slow_payload))
-                fast_resp = client.replay(template, overrides=build_overrides(template, param, fast_payload))
-                result.requests_made += 2
-                if slow_resp.error or fast_resp.error:
+                payloads = [f"{param.original_value}{slow}",
+                            f"{param.original_value}{mid}",
+                            f"{param.original_value}{fast}"]
+                resps = []
+                for payload in payloads:
+                    resp = client.replay(template, overrides=build_overrides(template, param, payload))
+                    result.requests_made += 1
+                    if resp.error:
+                        resp = None
+                    resps.append(resp)
+                if any(r is None for r in resps):
+                    passed = False
                     break
-                delta = slow_resp.elapsed_ms - fast_resp.elapsed_ms
-                samples.append({
-                    "delta_ms": round(delta, 1),
-                    "slow_ms": round(slow_resp.elapsed_ms, 1),
-                    "fast_ms": round(fast_resp.elapsed_ms, 1),
-                })
+                slow_ms, mid_ms, fast_ms = (r.elapsed_ms for r in resps)
+                linear = (slow_ms >= delay * 1000 * 0.8
+                          and mid_ms >= delay * 1000 * 0.35
+                          and slow_ms - fast_ms >= delay * 1000 * 0.6
+                          and slow_ms > mid_ms * 1.2)
+                sample = {
+                    "slow_ms": round(slow_ms, 1),
+                    "mid_ms": round(mid_ms, 1),
+                    "fast_ms": round(fast_ms, 1),
+                    "delta_ms": round(slow_ms - fast_ms, 1),
+                    "linear": linear,
+                }
+                samples.append(sample)
                 evidence.append(EvidenceRecord(
                     probe_id=f"sqli-time-{param.name}-{new_idx()}",
                     kind="http",
-                    label=f"时间盲注对照（{engine}）",
-                    request_summary=client.summarize(template, build_overrides(template, param, slow_payload)),
-                    response_snippet=(slow_resp.text or "")[:300],
-                    diff_summary=(f"slow={slow_resp.elapsed_ms:.0f}ms fast={fast_resp.elapsed_ms:.0f}ms "
-                                  f"delta={delta:.0f}ms"),
-                    extra={"engine": engine, "payload": slow_payload, "control": fast_payload,
-                           "delta_ms": round(delta, 1), "status": slow_resp.status_code},
+                    label=f"时间盲注线性校验（{engine}）",
+                    request_summary=client.summarize(template, build_overrides(template, param, payloads[0])),
+                    response_snippet=(resps[0].text or "")[:300],
+                    diff_summary=(f"slow={slow_ms:.0f}ms mid={mid_ms:.0f}ms fast={fast_ms:.0f}ms "
+                                  f"linear={linear}"),
+                    extra={"engine": engine, "payload": payloads[0],
+                           "control": payloads[2], **sample},
                 ))
+                if not linear:
+                    passed = False
+                    break
 
-            if len(samples) >= 2 and all(s["delta_ms"] >= delay * 1000 * 0.6 for s in samples) \
-                    and all(s["slow_ms"] >= delay * 1000 * 0.8 for s in samples):
-                slow_resp = client.replay(template, overrides=build_overrides(
-                    template, param, f"{param.original_value}{slow}"))
+            if passed and len(samples) == 2:
+                payload = f"{param.original_value}{slow}"
+                confirm = client.replay(template, overrides=build_overrides(template, param, payload))
                 result.requests_made += 1
-                if slow_resp.ok and slow_resp.status_code == base_status:
+                if confirm.ok and confirm.status_code == base_status:
                     return {"engine": engine, "samples": samples, "delay_seconds": delay,
-                            "payload": f"{param.original_value}{slow}"}
+                            "payload": payload, "linear_check": True}
         return None
 
 

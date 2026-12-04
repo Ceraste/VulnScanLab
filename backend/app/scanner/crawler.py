@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 
 from .http_client import ScopeLimits
 from .models import ParamLocation, ParameterRef, RequestTemplate
-from .safety import classify
+from .safety import classify, is_allowlisted, is_hard_denied
 
 SKIP_EXT_RE = re.compile(
     r"\.(png|jpe?g|gif|svg|ico|css|js|woff2?|ttf|eot|map|mp4|mp3|webp|pdf|zip|gz|tar|apk|exe|"
@@ -157,7 +157,9 @@ def form_templates(base_url: str, html: str, scope: ScopeLimits, *,
             if input_type == "hidden":
                 hidden[name] = value
             seeded = False
-            if value == "" and input_type in ("text", "search", ""):
+            # 只给 GET 表单补种子值（搜索框）；POST 表单保持原始空值，
+            # 否则会把“管理员”这类页面词当成业务数据提交。
+            if method == "GET" and value == "" and input_type in ("text", "search", ""):
                 seed = _seed_value(name, soup)
                 if seed:
                     value = seed
@@ -166,6 +168,12 @@ def form_templates(base_url: str, html: str, scope: ScopeLimits, *,
                                        original_value=value, seeded=seeded))
 
         if not fields:
+            continue
+
+        # 凭据/权限类表单：无论是否允许写操作都跳过（除非显式放行）
+        if is_hard_denied(clean_url) and not is_allowlisted(clean_url, allowlist):
+            if skipped is not None:
+                skipped.append(f"{method} {clean_url}: credential endpoint (hard-denied)")
             continue
 
         # 副作用判定：写操作表单默认不进入探测范围
@@ -200,6 +208,81 @@ def form_templates(base_url: str, html: str, scope: ScopeLimits, *,
     return templates
 
 
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                      r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{16,}")
+
+
+def structural_key(url: str) -> str:
+    """把 /article/1 与 /article/2、?id=1 与 ?id=2 归并为同一个“结构”。
+
+    用于爬取去重：避免数字型/伪静态列表把 max_pages 预算耗尽。
+    """
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return url
+    segments = []
+    for seg in (parsed.path or "/").split("/"):
+        if seg.isdigit():
+            segments.append(":num")
+        elif _UUID_RE.fullmatch(seg):
+            segments.append(":uuid")
+        elif _LONG_HEX_RE.fullmatch(seg):
+            segments.append(":hex")
+        else:
+            segments.append(seg)
+    query_keys = "&".join(sorted(k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)))
+    return urlunsplit((parsed.scheme, parsed.netloc, "/".join(segments), query_keys, ""))
+
+
+def captured_templates(captured: List[dict], page_url: str, scope: ScopeLimits,
+                       limit: int = 40) -> List[RequestTemplate]:
+    """把浏览器抓到的 XHR/fetch 请求转成请求模板（JSON / 表单 / 无 body）。"""
+    import json as _json
+
+    out: List[RequestTemplate] = []
+    for item in captured[:limit]:
+        url = str(item.get("url") or "")
+        if not url or not scope.allows(url):
+            continue
+        method = str(item.get("method") or "GET").upper()
+        raw_headers = {str(k): str(v) for k, v in (item.get("headers") or {}).items()}
+        keep = {}
+        for key, value in raw_headers.items():
+            lowered = key.lower()
+            if lowered in ("content-type", "accept", "x-requested-with") or lowered.startswith("x-"):
+                keep[key] = value
+        body = str(item.get("post_data") or "")
+        content_type = keep.get("Content-Type") or keep.get("content-type") or ""
+        # 查询串也是输入点：拆成参数并把 URL 归一化（否则重放时参数会重复）
+        parsed_url = urlsplit(url)
+        query_pairs = parse_qsl(parsed_url.query, keep_blank_values=True)
+        if query_pairs:
+            url = urlunsplit((parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", ""))
+        params: List[ParameterRef] = [
+            ParameterRef(name=k, location=ParamLocation.QUERY, original_value=v)
+            for k, v in query_pairs
+        ]
+        if body:
+            if "json" in content_type.lower() or body.lstrip().startswith(("{", "[")):
+                try:
+                    from .mutate import iter_json_scalar_paths
+                    data = _json.loads(body)
+                    params = [ParameterRef(name=path, location=ParamLocation.JSON,
+                                           original_value=str(value))
+                              for path, value in iter_json_scalar_paths(data) if path]
+                except ValueError:
+                    params = []
+            else:
+                params = [ParameterRef(name=k, location=ParamLocation.FORM, original_value=v)
+                          for k, v in parse_qsl(body, keep_blank_values=True)]
+        out.append(RequestTemplate(method=method, url=url, headers=keep, body=body,
+                                   content_type=content_type, parameters=params,
+                                   source_url=page_url))
+    return out
+
+
 def dedupe_templates(templates: List[RequestTemplate]) -> List[RequestTemplate]:
     seen: Set[str] = set()
     out: List[RequestTemplate] = []
@@ -226,7 +309,8 @@ def crawl(client, start_urls: List[str], scope: ScopeLimits, *, depth: int = 2,
     """
     result = CrawlResult()
     queue: List[tuple] = [(u, 0) for u in start_urls if scope.allows(u)]
-    visited: Set[str] = set()
+    visited: Set[str] = set()          # 实际 URL
+    visited_struct: Set[str] = set()   # 结构键，避免数字型列表耗尽预算
     login_paths = [p.lower().rstrip("/") for p in (login_paths or [])]
 
     def _is_login(url: str) -> bool:
@@ -242,6 +326,10 @@ def crawl(client, start_urls: List[str], scope: ScopeLimits, *, depth: int = 2,
         if url in visited:
             continue
         visited.add(url)
+        key = structural_key(url)
+        if key in visited_struct and current_depth > 0:
+            continue
+        visited_struct.add(key)
         if _is_login(url):
             result.skipped_login.append(url)
             continue
@@ -250,13 +338,17 @@ def crawl(client, start_urls: List[str], scope: ScopeLimits, *, depth: int = 2,
             continue
 
         links: List[str] = []
+        captured: List[dict] = []
         html = ""
         final_url = url
 
         if render and browser is not None:
             rendered = browser.crawl_page(url)
-            if rendered:
+            if rendered and len(rendered) == 4:
+                final_url, html, links, captured = rendered
+            elif rendered:
                 final_url, html, links = rendered
+                captured = []
         if not html:
             try:
                 resp = client.request("GET", url)
@@ -285,6 +377,10 @@ def crawl(client, start_urls: List[str], scope: ScopeLimits, *, depth: int = 2,
             allow_stateful=allow_stateful, allowlist=allowlist,
             skipped=result.skipped_stateful,
         ))
+        if captured:
+            # 浏览器抓到的 XHR/fetch：前后端分离应用的主要输入点来源
+            result.templates.extend(captured_templates(captured, final_url, scope))
+            result.notes.append(f"{final_url}: 捕获 {len(captured)} 个 XHR/fetch 请求")
 
         if current_depth < depth:
             candidates = links or extract_links(final_url, html, scope)
@@ -300,12 +396,19 @@ def crawl(client, start_urls: List[str], scope: ScopeLimits, *, depth: int = 2,
                 if UNSAFE_PATH_RE.search(urlsplit(link).path or ""):
                     result.skipped_unsafe.append(link)
                     continue
+                if is_hard_denied(link) and not is_allowlisted(link, allowlist):
+                    result.skipped_stateful.append(f"GET {link}: credential endpoint (hard-denied)")
+                    continue
                 # 链接本身也可能带副作用（例如 GET /employee/delete?id=1）
                 ok, reason = classify("GET", link, allowlist=allowlist)
                 if not ok and not allow_stateful:
                     result.skipped_stateful.append(f"GET {link}: {reason}")
                     continue
-                if link not in visited and (link, current_depth + 1) not in queue:
+                if link in visited:
+                    continue
+                if structural_key(link) in visited_struct and current_depth + 1 > 0:
+                    continue
+                if (link, current_depth + 1) not in queue:
                     queue.append((link, current_depth + 1))
 
     result.templates = dedupe_templates(result.templates)

@@ -79,6 +79,10 @@
 | `tests/integration/test_sqli_contexts.py` | 数字参数被引号包裹、排序参数线索、时间盲注（开关）、修复页不误报 |
 | `tests/integration/test_xss_contexts.py` | textarea/title/JSON 脚本块/事件属性/srcdoc、多处反射、DOM 线索、存储型、CSP 解析 |
 | `tests/integration/test_api_extras.py` | 登录测试、复扫对比（新增/已修复/仍存在）、复核备注、批量复核 |
+| `tests/integration/test_modules_extra.py` | 上传类型策略、CSRF 状态变更/恢复/SameSite、SSRF 回调与 OOB、引擎接线 |
+| `tests/integration/test_spa_capture.py` | XHR/fetch 抓包、JSON 模板生成、URL 结构去重 |
+| `tests/integration/test_importers.py` | OpenAPI / HAR 转请求模板、导入接口 |
+| `tests/integration/test_authz.py` | 多账号解析、跨账号/匿名越权检出、受保护端点不误报 |
 
 ## 5.1 副作用防护验证
 
@@ -107,3 +111,5 @@
 8. DOM 型 XSS 只做“参数名出现在内联脚本”的启发式线索，不做运行时污点分析。
 9. 存储型 XSS 需要显式开启并放行提交路径；回读地址默认用表单所在页。
 10. 时间盲注受网络抖动影响，默认关闭；开启后单点会多花约 10~15 秒。
+11. SSRF 回调只监听回环地址，当前仅对本地目标有效；远程目标需自建可公网访问的回调服务。
+12. 上传与 CSRF 需要显式放行写路径，否则会被安全层拦截并记录。

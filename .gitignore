@@ -23,3 +23,6 @@ Thumbs.db
 
 # 具体授权目标的输入点清单（只保留通用示例）
 scripts/specs/*.local.json
+
+# 靶场运行时产生的上传文件
+lab/uploads/

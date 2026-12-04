@@ -182,6 +182,9 @@ class ScanContext:
     cancel_signal: Any = None                # callable() -> bool
     evidence_store: List[EvidenceRecord] = field(default_factory=list)
     probe_prefix: str = ""
+    # 任务级插件可用：本次扫描发现的端点与可用的测试账号会话
+    endpoints: List[str] = field(default_factory=list)
+    accounts: List[Dict[str, Any]] = field(default_factory=list)
 
     def cancelled(self) -> bool:
         if self.cancel_signal is None:

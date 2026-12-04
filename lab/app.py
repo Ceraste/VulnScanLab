@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import html
+import httpx
 import json
 import os
 import random
@@ -19,8 +20,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+                               PlainTextResponse, RedirectResponse)
 
 BASE = Path(__file__).resolve().parent
 DB_PATH = BASE / "lab.db"
@@ -704,11 +706,11 @@ def xss_multi(q: str = "") -> str:
 def xss_dom(keyword: str = "") -> str:
     # 参数不进入 HTML，只被前端脚本读取：疑似 DOM 型 XSS
     return _page("DOM 场景", """
+<p id="out">结果</p>
 <script>
   const kw = new URLSearchParams(location.search).get('keyword');
   if (kw) { document.getElementById('out').textContent = kw; }
 </script>
-<p id="out">结果</p>
 """)
 
 
@@ -732,3 +734,219 @@ def stored_list() -> str:
 def stored_clear():
     _STORED.clear()
     return _page("已清空", "<p>ok</p>")
+
+
+# ------------------------------------------------------------------ SSRF 场景
+def _fetch_loopback_only(url: str) -> httpx.Response:
+    """只允许抓取回环地址：这是测试靶场的限制，避免被当成真实 SSRF 跳板。"""
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(url).hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError("靶场限制：只允许抓取回环地址")
+    return httpx.get(url, timeout=5, trust_env=False)
+
+
+@app.get("/ssrf/fetch", response_class=HTMLResponse)
+def ssrf_fetch(url: str = "") -> str:
+    if not url:
+        return _page("SSRF（有漏洞）", """
+<form method="get" action="/ssrf/fetch">
+  <input name="url" size="50" value="http://127.0.0.1:5000/">
+  <button>抓取</button>
+</form>""")
+    try:
+        r = _fetch_loopback_only(url)
+        body = f"<p>状态码：{r.status_code}</p><pre>{html.escape(r.text[:500])}</pre>"
+    except Exception as exc:  # noqa: BLE001
+        body = f"<p>抓取失败：{html.escape(str(exc))}</p>"
+    return _page("SSRF 抓取结果", body)
+
+
+@app.get("/ssrf/safe", response_class=HTMLResponse)
+def ssrf_safe(url: str = "") -> str:
+    # 修复版：拒绝一切外部抓取（演示“已阻止”）
+    if not url:
+        return _page("SSRF（已修复）", "<p>该接口不接受外部 URL。</p>")
+    return _page("SSRF 已被阻止", "<p>请求被拒绝：不允许服务端抓取外部地址。</p>")
+
+
+# ------------------------------------------------------------------ 文件上传场景
+UPLOAD_DIR = BASE / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+ALLOWED_UPLOAD_EXT = {".jpg", ".jpeg", ".png", ".pdf"}
+
+
+def _ext(name: str) -> str:
+    return ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+
+
+@app.get("/upload", response_class=HTMLResponse)
+def upload_page() -> str:
+    return _page("文件上传（严格策略）", """
+<form method="post" action="/upload" enctype="multipart/form-data">
+  <input type="file" name="file" required>
+  <button>上传</button>
+</form>""")
+
+
+@app.post("/upload", response_class=HTMLResponse)
+async def upload_strict(file: UploadFile = File(...)):
+    name = os.path.basename(file.filename or "upload.bin")
+    if _ext(name) not in ALLOWED_UPLOAD_EXT:
+        return _page("上传失败", "<p>文件类型不允许。</p>")
+    data = await file.read()
+    (UPLOAD_DIR / name).write_bytes(data)
+    return _page("上传成功", f"<p>上传成功：<a href='/uploads/{html.escape(name)}'>/uploads/{html.escape(name)}</a></p>")
+
+
+@app.get("/upload_weak", response_class=HTMLResponse)
+def upload_weak_page() -> str:
+    return _page("文件上传（弱策略）", """
+<form method="post" action="/upload_weak" enctype="multipart/form-data">
+  <input type="file" name="file" required>
+  <button>上传</button>
+</form>""")
+
+
+@app.post("/upload_weak", response_class=HTMLResponse)
+async def upload_weak(file: UploadFile = File(...)):
+    # 漏洞：不校验类型
+    name = os.path.basename(file.filename or "upload.bin")
+    data = await file.read()
+    (UPLOAD_DIR / name).write_bytes(data)
+    return _page("上传成功", f"<p>上传成功：/uploads/{html.escape(name)}</p>")
+
+
+@app.get("/uploads/{name}")
+def uploaded_file(name: str):
+    path = UPLOAD_DIR / os.path.basename(name)
+    if not path.exists():
+        return PlainTextResponse("not found", status_code=404)
+    return FileResponse(str(path))
+
+
+@app.get("/upload/delete", response_class=HTMLResponse)
+def upload_delete(name: str = "") -> str:
+    path = UPLOAD_DIR / os.path.basename(name)
+    if path.exists():
+        path.unlink()
+        return _page("已清理", "<p>已删除测试文件</p>")
+    return _page("无需清理", "<p>文件不存在</p>")
+
+
+# ------------------------------------------------------------------ CSRF 场景
+_ACCOUNT = {"email": "admin@lab.local"}
+
+
+@app.get("/account", response_class=HTMLResponse)
+def account_page() -> str:
+    return _page("个人设置", f"<p>当前邮箱：<span id='email'>{html.escape(_ACCOUNT['email'])}</span></p>")
+
+
+@app.get("/account_form", response_class=HTMLResponse)
+def account_form() -> str:
+    return _page("修改邮箱（无令牌）", f"""
+<form method="post" action="/account/email">
+  <input name="email" value="{html.escape(_ACCOUNT['email'])}">
+  <button>保存</button>
+</form>""")
+
+
+@app.post("/account/email", response_class=HTMLResponse)
+def account_email(email: str = Form("")):
+    # 漏洞：不校验令牌、不校验 Origin
+    _ACCOUNT["email"] = email
+    return _page("已保存", f"<p>邮箱已更新为：{html.escape(email)}</p>")
+
+
+@app.get("/account_form_protected", response_class=HTMLResponse)
+def account_form_protected() -> str:
+    return _page("修改邮箱（有令牌）", f"""
+<form method="post" action="/account/email_protected">
+  <input name="email" value="{html.escape(_ACCOUNT['email'])}">
+  <input type="hidden" name="csrf_token" value="lab-token">
+  <button>保存</button>
+</form>""")
+
+
+@app.post("/account/email_protected", response_class=HTMLResponse)
+def account_email_protected(email: str = Form(""), csrf_token: str = Form("")):
+    # 修复版：校验令牌
+    if csrf_token != "lab-token":
+        return _page("已拒绝", "<p>缺少或错误的 CSRF 令牌。</p>")
+    _ACCOUNT["email"] = email
+    return _page("已保存", f"<p>邮箱已更新为：{html.escape(email)}</p>")
+
+
+@app.get("/account/reset", response_class=HTMLResponse)
+def account_reset() -> str:
+    _ACCOUNT["email"] = "admin@lab.local"
+    return _page("已重置", "<p>邮箱已恢复默认</p>")
+
+
+# ------------------------------------------------------------------ SPA / XHR 场景
+@app.get("/spa", response_class=HTMLResponse)
+def spa_page() -> str:
+    return _page("SPA 页面", """
+<div id="out">loading</div>
+<script>
+  fetch('/spa/api?tag=hello').then(r => r.text()).then(t => {
+    document.getElementById('out').textContent = t;
+  });
+  fetch('/spa/api', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({filter: {keyword: 'a'}, page: 1})
+  });
+</script>""")
+
+
+@app.get("/spa/api", response_class=JSONResponse)
+def spa_api_get(tag: str = ""):
+    return JSONResponse({"tag": tag, "items": [{"id": 1, "name": tag}]})
+
+
+@app.post("/spa/api", response_class=JSONResponse)
+def spa_api_post(payload: dict):
+    return JSONResponse({"received": payload, "items": []})
+
+
+@app.get("/xss/dom_inner", response_class=HTMLResponse)
+def xss_dom_inner(keyword: str = "") -> str:
+    # 参数不进入服务端 HTML，前端脚本把它写入 innerHTML：典型 DOM XSS
+    return _page("DOM innerHTML", """
+<p id="out"></p>
+<script>
+  const kw = new URLSearchParams(location.search).get('keyword');
+  if (kw) { document.getElementById('out').innerHTML = kw; }
+</script>""")
+
+
+
+# ------------------------------------------------------------------ 越权场景
+@app.get("/authz/admin", response_class=HTMLResponse)
+def authz_admin(request: Request):
+    if _current_user(request) != "admin":
+        return HTMLResponse(_page("拒绝访问", "<p>403 需要管理员权限</p>"), status_code=403)
+    return _page("管理数据", "<p>ADMIN-ONLY 员工薪资汇总：alice 18000，bob 15000，carol 16000</p>")
+
+
+@app.get("/authz/insecure", response_class=HTMLResponse)
+def authz_insecure():
+    # 漏洞：未做任何鉴权，匿名即可读取
+    return _page("公开数据", "<p>PUBLIC-SECRET 客户名单：alice / bob / carol，合同金额 120000</p>")
+
+
+@app.get("/authz/idor", response_class=HTMLResponse)
+def authz_idor(request: Request, id: str = "1"):
+    # 漏洞：任何登录用户都能读取任意员工记录（未做对象级授权）
+    if _current_user(request) is None:
+        return RedirectResponse("/gate?next=/authz/idor", status_code=302)
+    return _page("员工详情", f"<p>IDOR-DATA 员工 {html.escape(id)}：Alice，薪资 18000，身份证 000000000000000000</p>")
+
+
+@app.get("/authz/leak", response_class=HTMLResponse)
+def authz_leak(user_id: str = "1"):
+    # 漏洞：带对象 ID，且完全未鉴权
+    return _page("客户资料", f"<p>LEAK 客户 {html.escape(user_id)}：Alice，合同金额 120000</p>")
